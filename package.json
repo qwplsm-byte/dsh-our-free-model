@@ -135,7 +135,9 @@
     "src/plugin-platform/helpers/windows-job.cs",
     "src/plugin-platform/helpers/windows-job.ps1",
     "src/magpie/LICENSE.magpie",
-    "src/magpie/launcher-worker.mjs"
+    "src/magpie/launcher-worker.mjs",
+    "src/response-body.js",
+    "src/upgrade-files.js"
   ],
   "keywords": [
     "dsh",
