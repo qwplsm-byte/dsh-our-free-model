@@ -16,11 +16,13 @@ const dshHome = path.join(scratch, 'dsh')
 const otherDir = path.join(scratch, 'other')
 const warnings = []
 const requests = []
+let traeDelay
 let service, other
 let checks = 0, failures = 0
 let hold
 let cancelled = false
 let loginReady = true
+let miniScenario = 'cancel', miniPolls = 0
 let legacyEacWorker = false
 const eacBindings = new Map()
 const bindingHeaders = { 'x-ofm-login-binding': 's256' }
@@ -56,6 +58,17 @@ const upstream = http.createServer(async (req, res) => {
   const body = raw ? req.headers['content-type']?.includes('application/x-www-form-urlencoded')
     ? Object.fromEntries(new URLSearchParams(raw)) : JSON.parse(raw) : {}
   requests.push({ pathname, link, body, headers: req.headers })
+  if (traeDelay && pathname.endsWith('/batch_get_detail_param')) {
+    json(res, { function_configs: [{ function: 'solo_agent',
+      config_info_list: ['seconds', 'date', 'invalid'].map(label => ({ config_name: 'fixture-delay-' + label, config_switch: true })),
+    }] })
+    return
+  }
+  if (traeDelay && /\/llm_(?:utils|raw)_chat$/.test(pathname)) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Retry-After': traeDelay })
+    res.end('event: error\ndata: {"code":4011,"message":"slow down"}\n\n')
+    return
+  }
   const signed = typeof req.headers['x-ofm-signature'] === 'string'
   if (signed) {
     const expected = signSealedRequest(openSeal().signingSecret, { method: req.method, path: pathname.replace(/^\/remote/, ''), body: raw }, Number(req.headers['x-ofm-timestamp']))
@@ -85,6 +98,21 @@ const upstream = http.createServer(async (req, res) => {
     json(res, { ok: true })
   } else if (pathname.endsWith('/pool')) {
     json(res, { ok: true, inflight: 3, pool: 100, active24h: 5, poolSource: 'configured' })
+  } else if (pathname.endsWith('/oauth2/device/code')) {
+    miniPolls = 0
+    json(res, { user_code: 'fixture-mini', verification_url: fixture + '/mini', expired_in: Date.now() + 60_000, interval: 100 })
+  } else if (pathname.endsWith('/oauth2/token')) {
+    miniPolls++
+    if (miniScenario === 'cancel') json(res, { error: 'authorization_pending' }, 400)
+    else if (miniScenario === 'denied') json(res, { error: 'access_denied', error_description: 'private fixture detail' }, 400)
+    else if (miniPolls === 1) { res.writeHead(400); res.end('temporary upstream failure') }
+    else json(res, { access_token: 'fixture-mini-access', refresh_token: 'fixture-mini-refresh', expires_in: 3600 })
+  } else if (pathname.endsWith('/checkin_credits/status')) {
+    if (req.headers.authorization?.endsWith('fixture-trae-a')) json(res, { code: '1001' }, 403)
+    else json(res, { enable: true, checked_in: requests.some(row => row.pathname.endsWith('/checkin_credits/claim')
+      && row.headers.authorization === req.headers.authorization), credits: 17 })
+  } else if (pathname.endsWith('/checkin_credits/claim')) {
+    json(res, { code: 0, message: 'success' })
   } else if (pathname.endsWith('/user_management/authorize/device')) {
     json(res, { device_code: 'fixture-device', user_code: 'FIXTURE', verification_uri: `${fixture}/login`, verification_uri_complete: `${fixture}/login?code=FIXTURE`, expires_in: 300, interval: 1 })
   } else if (pathname.endsWith('/user_management/authenticate')) {
@@ -186,7 +214,7 @@ const assertUnsupportedDataPreserved = () => {
   for (const [ref, value] of Object.entries(unsupportedCredentials)) assert.equal(credentials[ref], value)
 }
 
-let key
+let key, privilegedCookie
 const api = async (suffix, body, extra = {}) => {
   const response = await fetch(service.url + suffix, {
     method: body === undefined ? 'GET' : 'POST',
@@ -197,10 +225,20 @@ const api = async (suffix, body, extra = {}) => {
   return { response, value }
 }
 const rpc = async (method, payload = {}) => {
-  const { response, value } = await api('/api/management/channels/rpc', { method, payload })
+  const { response, value } = await api('/api/management/channels/rpc', { method, payload }, { authorization: '', cookie: privilegedCookie })
   assert.equal(response.status, 200)
   if (!value.ok) throw new Error(value.error.message)
   return value.value
+}
+const rpcRaw = (method, payload = {}) => api('/api/management/channels/rpc', { method, payload }, { authorization: '', cookie: privilegedCookie })
+const loginPrivileged = async () => {
+  const managementKey = JSON.parse(fs.readFileSync(service.keyFile)).managementKey
+  const response = await fetch(service.url + '/api/management/session', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key: managementKey }),
+  })
+  assert.equal(response.status, 200)
+  privilegedCookie = response.headers.get('set-cookie').split(';')[0]
 }
 try {
   await check('独立版错误保留 status 与 Retry-After 结构', async () => {
@@ -233,8 +271,10 @@ try {
   service = await startStandalone({ dataDir, port: 0, refresh: false, logger: { warn: message => warnings.push(message), info() {} } })
   await service.ready
   key = JSON.parse(fs.readFileSync(service.keyFile)).forwardKey
-  await check('十个真实渠道注册，独立目录、统一模型目录和机读能力可用', async () => {
-    assert.equal(service.channels.providers.length, 10)
+  await loginPrivileged()
+  await check('十一个真实渠道注册，独立目录、统一模型目录和机读能力可用', async () => {
+    assert.equal(service.channels.providers.length, 11)
+    assert.ok(service.channels.providers.includes('minimaxintl'))
     assert.equal(service.channels.providers.includes('opencode'), false)
     assert.equal((await rpc('account.list', { provider: 'cline' })).accounts.length, 1)
     const { value } = await api('/v1/models')
@@ -501,7 +541,7 @@ try {
         ['login.poll', { accountId }], ['account.update', { accountId, patch: { nickname: '不得修改' } }],
         ['account.delete', { accountId }], ['account.test', { accountId }], ['account.reset', { accountId }],
       ]) {
-        const reply = await api('/api/management/channels/rpc', { method, payload })
+        const reply = await rpcRaw(method, payload)
         assert.equal(reply.response.status, 200)
         assert.equal(reply.value.ok, false, `${provider} ${method}: ${JSON.stringify(reply.value)}`)
         assert.equal(reply.value.error.code, 'provider-unsupported', `${provider} ${method}`)
@@ -522,9 +562,14 @@ try {
     }
     assert.equal((await api('/api/management/channels/rpc', { method: 'account.list', payload: { provider: 'cline' } }, { origin: 'http://evil.invalid' })).response.status, 403)
     assert.equal((await api('/api/management/channels/rpc', { method: 'gateway.getEnabled', payload: {} })).value.value.apiKey.value, key)
+    assert.equal((await api('/api/management/channels/rpc', { method: 'backup.export', payload: {} })).response.status, 403)
+    assert.equal((await api('/api/management/channels/rpc', { method: 'account.update', payload: { accountId: 'cline-fixture', patch: { nickname: 'denied' } } })).response.status, 403)
+    assert.equal((await api('/api/management/channels/rpc', { method: 'model.getMaxContext', payload: { provider: 'trae' } })).response.status, 200)
   })
   await check('真实 Cline / Loomy 适配器非流式、SSE、Responses、工具及用量链路', async () => {
     const before = (await api('/api/management/stats')).value
+    const healthFor = async provider => (await rpc('account.list', { provider })).accounts.find(row => row.id === provider + '-fixture').health
+    const prior = { cline: await healthFor('cline'), loomy: await healthFor('loomy') }
     const body = { model: 'cline/cline-free/mimo-v2.6-flash', messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }] }
     const reply = await api('/v1/chat/completions', body)
     assert.equal(reply.response.status, 200)
@@ -540,6 +585,13 @@ try {
     const stats = (await api('/api/management/stats')).value
     assert.equal(stats.turns - before.turns, 3)
     assert.equal(stats.grand.input - before.grand.input, 33)
+    for (const [provider, count] of [['cline', 2], ['loomy', 1]]) {
+      const health = await healthFor(provider)
+      assert.ok(health, provider + ' account.list should include local request health')
+      assert.equal(health.calls - (prior[provider]?.calls ?? 0), count)
+      assert.ok(health.totalP95 >= 0)
+      assert.doesNotMatch(JSON.stringify(health), /[0-9a-f]{32}|fixture|account-ok/)
+    }
     const ledger = await rpc('usage.tokenLedger', {})
     assert.ok(JSON.stringify(ledger).includes('cline-free/mimo-v2.6-flash'))
     assert.ok(JSON.stringify(ledger).includes('fixture-free'))
@@ -650,8 +702,8 @@ try {
     legacyEacWorker = true
     try {
       const old = await api('/api/management/eac/login/start', {})
-      assert.equal(old.response.status, 502)
-      assert.deepEqual(old.value, { error: 'binding-unavailable' })
+      assert.equal(old.response.status, 409)
+      assert.deepEqual(old.value, { error: 'binding-unavailable', code: 'EAC_BINDING_UNCONFIRMED' })
       assert.equal(eacBindings.size, 0)
       assert.equal(fs.existsSync(path.join(dataDir, 'eac-user.json')), false)
     } finally {
@@ -684,6 +736,87 @@ try {
     assert.equal(service.runtime.catalog.some(row => row.channel === 'eac'), false)
     assert.equal(fs.existsSync(path.join(dataDir, 'eac-user.json')), false)
     assert.equal(JSON.parse(fs.readFileSync(path.join(dshHome, 'our-free-model/eac-user.json'))).token, 'dsh-sentinel')
+  })
+  await check('TRAE 签到预检被拒后只处理剩余账号', async () => {
+    const from = requests.length
+    const { results } = await rpc('credits.claimAll', { provider: 'trae' })
+    assert.deepEqual(results.map(row => [row.accountId, row.outcome.kind]), [['trae-a', 'failed'], ['trae-b', 'claimed']])
+    assert.equal(results[0].outcome.code, 1001)
+    assert.equal(results[1].outcome.credit, 17)
+    const claims = requests.slice(from).filter(row => row.pathname.endsWith('/checkin_credits/claim'))
+    assert.equal(claims.length, 1)
+    assert.ok(claims[0].headers.authorization.endsWith('fixture-trae-b'))
+  })
+  await check('TRAE 独立端向客户端传递 4011 的等待秒数，冷却期间不重复调用', async () => {
+    try {
+      traeDelay = '1200'
+      for (const accountId of ['trae-a', 'trae-b']) await rpc('account.update', { accountId, patch: { refreshable: true } })
+      await rpc('model.refresh', { provider: 'trae' })
+      await service.channels.refresh()
+      const models = (await api('/v1/models')).value.data.filter(row => row.owned_by === 'trae')
+      for (const [kind, seconds] of [['seconds', 1200], ['date', 90], ['invalid', 60]]) {
+        const model = models.find(row => row.id.endsWith('fixture-delay-' + kind))?.id
+        assert.ok(model)
+        traeDelay = kind === 'date' ? new Date(Date.now() + seconds * 1000).toUTCString() : kind === 'invalid' ? 'oops' : String(seconds)
+        for (const sent of [2, 0]) {
+          const from = requests.length
+          const { response, value } = await api('/v1/chat/completions', { model, messages: [{ role: 'user', content: 'fixture' }] })
+          assert.equal(response.status, 429)
+          assert.equal(value.error.code, 'RATE_LIMIT')
+          const wait = Number(response.headers.get('retry-after'))
+          assert.ok(wait > seconds - 10 && wait <= seconds, kind + ': ' + wait)
+          assert.equal(requests.slice(from).filter(row => /\/llm_(?:utils|raw)_chat$/.test(row.pathname)).length, sent)
+        }
+      }
+    } finally {
+      traeDelay = undefined
+      for (const accountId of ['trae-a', 'trae-b']) await rpc('account.update', { accountId, patch: { refreshable: false } })
+      await service.channels.refresh()
+    }
+  })
+  await check('MiniMax 国际版在独立端完成授权、拒绝及取消，临时错误沿用同一设备码', async () => {
+    const provider = 'minimaxintl'
+    const list = async () => (await rpc('account.list', { provider })).accounts
+    for (const scenario of ['cancel', 'denied', 'success']) {
+      miniScenario = scenario
+      const from = requests.length
+      const { accountId, loginUrl } = await rpc('account.create', { provider })
+      assert.equal(loginUrl, fixture + '/mini')
+      const payload = { accountId, provider }
+      if (scenario === 'cancel') {
+        assert.equal((await rpc('login.poll', payload)).done, false)
+        await rpc('login.cancel', payload)
+      } else {
+        const deadline = Date.now() + 8000
+        let result
+        do {
+          result = await rpc('login.poll', payload)
+          if (!result.done) await new Promise(resolve => setTimeout(resolve, 100))
+        } while (!result.done && Date.now() < deadline)
+        assert.equal(result.done, true)
+        assert.equal(result.success, scenario === 'success')
+        assert.doesNotMatch(JSON.stringify(result), /fixture-mini|private fixture/)
+        if (scenario === 'denied') assert.deepEqual(await rpc('login.poll', payload), result)
+        else {
+          await rpc('login.cancel', payload)
+          const saved = (await list()).find(row => row.id === accountId)
+          assert.ok(saved?.refreshable)
+          const values = JSON.parse(fs.readFileSync(path.join(dataDir, 'channel-credentials.json'), 'utf8'))
+          assert.equal(JSON.parse(values[saved.credentialRef]).access_token, 'fixture-mini-access')
+          await rpc('account.delete', { accountId })
+        }
+      }
+      const oauth = requests.slice(from).filter(row => row.pathname.includes('/oauth2/'))
+      assert.ok(oauth.every(row => row.headers['x-ofm-fixture-host'] === 'account.minimax.io'))
+      assert.equal(oauth.filter(row => row.pathname.endsWith('/device/code')).length, 1)
+      if (scenario === 'success') {
+        const polls = oauth.filter(row => row.pathname.endsWith('/token'))
+        assert.equal(polls.length, 2)
+        assert.ok(polls.every(row => row.body.user_code === 'fixture-mini' && row.body.code_verifier))
+        assert.equal(polls[0].body.code_verifier, polls[1].body.code_verifier)
+      }
+      assert.equal((await list()).some(row => row.id === accountId), false)
+    }
   })
   await check('账号轮询完成后凭据只在后端落盘，可修改、备份和删除', async () => {
     const started = await rpc('account.create', { provider: 'cline' })
@@ -723,6 +856,7 @@ try {
     service = await startStandalone({ dataDir, port: 0, refresh: false, logger: { warn() {}, info() {} } })
     await service.ready
     key = JSON.parse(fs.readFileSync(service.keyFile)).forwardKey
+    await loginPrivileged()
     assert.equal((await rpc('account.list', { provider: 'cline' })).accounts[0].nickname, '新昵称')
     assert.equal((await rpc('credits.permanentLock', { provider: 'loomy' })).locked, true)
     assertUnsupportedDataPreserved()
@@ -791,7 +925,7 @@ try {
     const seen = []
     let opened = null
     const eac = createStandaloneEac({
-      dataDir: dir, credentialOf: () => ({ mode: 'worker', base: 'https://202.189.51.40/eac/v1', signingSecret: 's'.repeat(32) }),
+      dataDir: dir, credentialOf: () => ({ mode: 'worker', base: 'https://64.178.100.105/eac/v1', signingSecret: 's'.repeat(32) }),
       fetch: async (url, { headers, redirect }) => {
         assert.equal(redirect, 'manual')
         assert.match(headers['x-ofm-login-challenge'], /^[A-Za-z0-9_-]{43}$/)

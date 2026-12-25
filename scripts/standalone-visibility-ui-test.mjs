@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 import { createRequire } from 'node:module'
 import { buildModelVisibility, hiddenIdsFor, isModelHiddenByAllowlist, isModelHiddenByLane } from '../src/store.js'
-import { filterModels, testModelIdFor } from '../packages/standalone/frontend/models-data.mjs'
+import { discoveryAccessStatus, filterModels, filterProviderDirectory, providerDirectoryState, testModelIdFor } from '../packages/standalone/frontend/models-data.mjs'
 import { visibilityCopy } from '../packages/standalone/frontend/visibility-data.mjs'
 import { t as translate, numLocale, providerText } from '../packages/standalone/frontend/i18n.mjs'
 import { formatNumber, formatCompact } from '../packages/standalone/frontend/format.mjs'
@@ -11,7 +11,8 @@ import { formatNumber, formatCompact } from '../packages/standalone/frontend/for
 const require = createRequire(new URL('../packages/standalone/package.json', import.meta.url))
 const { transformSync } = require('esbuild')
 const source = fs.readFileSync(new URL('../packages/standalone/frontend/models.tsx', import.meta.url), 'utf8')
-const body = source.slice(source.indexOf('const availabilityNames')).replace('export function Models', 'function Models')
+const accessSource = fs.readFileSync(new URL('../packages/standalone/frontend/eac-models.ts', import.meta.url), 'utf8')
+const body = accessSource.replace(/^export /gm, '') + '\n' + source.slice(source.indexOf('const availabilityNames')).replace('export function Models', 'function Models')
 let cursor = 0
 const cells = []
 const react = {
@@ -78,6 +79,11 @@ const host = {
 }
 const context = {
   ...react,
+  discoveryAccessStatus,
+  filterProviderDirectory,
+  providerDirectoryState,
+  useEacStatus: () => ({ checking: false, error: undefined, manual: false, status: undefined, refresh: async () => {} }),
+  useManagementResource: () => ({ data: undefined, error: undefined, loading: false, reload: async () => {} }),
   h: react.createElement,
   Fragment: react.Fragment,
   providers: [],
@@ -107,8 +113,8 @@ const context = {
   Button,
   Input: component('input'),
   Boxes: 'boxes', Check: 'check', CircleAlert: 'alert', CircleCheck: 'check-circle', Copy: 'copy',
-  Eye: 'eye', EyeOff: 'eye-off', LoaderCircle: 'loader', Play: 'play', RefreshCw: 'refresh',
-  Search: 'search', SlidersHorizontal: 'sliders', Square: 'square', X: 'close',
+  Eye: 'eye', EyeOff: 'eye-off', LoaderCircle: 'loader', LockKeyhole: 'lock', LogIn: 'login', Play: 'play', RefreshCw: 'refresh',
+  Search: 'search', SlidersHorizontal: 'sliders', Square: 'square', Star: 'star', X: 'close',
 }
 vm.createContext(context)
 vm.runInContext(transformSync(body + '\nglobalThis.Page = Models', {

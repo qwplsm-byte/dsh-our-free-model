@@ -29,9 +29,7 @@ export function useHubResource<T>(path: string | null) {
   return { data, error, loading, reload, setData }
 }
 type HubContextValue = { status?: HubStatus; capabilities: Capability[]; jobs: Job[]; loading: boolean; error: string;
-  connection: 'connecting' | 'live' | 'offline' | 'denied'; revision: number; pending: string; toast: string;
-  nvidia: { checked: boolean; available: boolean; authorized: boolean; starred: boolean; repo?: string; error: string; locked: boolean };
-  refreshNvidia(): Promise<void>;
+  connection: 'connecting' | 'live' | 'offline' | 'denied' | 'starting' | 'unsafe' | 'busy' | 'storage' | 'failed'; revision: number; pending: string; toast: string;
   refresh(): Promise<void>; addJob(job: Job): void; run<T>(name: string, action: (signal: AbortSignal) => Promise<T>, apply?: (value: T) => void): Promise<void>;
   module(id: string): boolean; capability(id: string, modelId?: string): Capability | undefined; dismiss(): void }
 const HubContext = createContext<HubContextValue | null>(null)
@@ -41,38 +39,28 @@ export function HubProvider({ host, children }: { host: Host; children: ReactNod
   const [status, setStatus] = useState<HubStatus>(), [capabilities, setCapabilities] = useState<Capability[]>([]), [jobs, setJobs] = useState<Job[]>([])
   const [loading, setLoading] = useState(true), [error, setError] = useState(''), [connection, setConnection] = useState<HubContextValue['connection']>('connecting')
   const [revision, setRevision] = useState(0), [pending, setPending] = useState(''), [toast, setToast] = useState('')
-  const [nvidia, setNvidia] = useState<HubContextValue['nvidia']>({ checked: false, available: false, authorized: false, starred: false, error: '', locked: false })
   const lifecycle = useRef<AbortController | null>(null), operation = useRef<AbortController | null>(null), refreshId = useRef(0)
+  const incomplete = useRef(false)
   const addJob = useCallback((job: Job) => { setJobs(rows => mergeJob(rows, job)) }, [])
-  const refreshNvidia = useCallback(async () => {
-    const signal = lifecycle.current?.signal
-    if (!signal || signal.aborted) return
-    try {
-      const status = await host.request<{ available?: boolean; authorized?: boolean; starred?: boolean; repo?: string }>('/eac/status', undefined, 20000, signal)
-      if (!signal.aborted) setNvidia({ checked: true, available: status?.available === true, authorized: status?.authorized === true,
-        starred: status?.starred === true, repo: typeof status?.repo === 'string' ? status.repo : undefined, error: '', locked: status?.authorized !== true || status?.starred !== true })
-    } catch (reason) {
-      if (!signal.aborted) setNvidia(previous => ({ ...previous, checked: true, error: hubFailure(reason), locked: true }))
-    }
-  }, [host])
   const refresh = useCallback(async () => {
     const signal = lifecycle.current?.signal
     if (!signal || signal.aborted) return
     const current = ++refreshId.current
-    const values = await Promise.allSettled([hubApi.status(signal), hubApi.capabilities(signal), hubApi.jobs(signal)])
-    if (signal.aborted || current !== refreshId.current) return
-    const [statusValue, capabilityValue, jobsValue] = values
-    if (statusValue.status === 'fulfilled') setStatus(statusValue.value)
-    if (capabilityValue.status === 'fulfilled') setCapabilities(capabilityValue.value.capabilities)
-    if (jobsValue.status === 'fulfilled') setJobs(rows => jobsValue.value.jobs.reduce(mergeJob, rows))
+    // Hardware and engine probes can be slow. Show each independent result as it arrives.
+    const latest = () => !signal.aborted && current === refreshId.current
+    const values = await Promise.allSettled([
+      hubApi.status(signal).then(value => { if (latest()) setStatus(value) }),
+      hubApi.capabilities(signal).then(value => { if (latest()) setCapabilities(value.capabilities) }),
+      hubApi.jobs(signal).then(value => { if (latest()) setJobs(rows => value.jobs.reduce(mergeJob, rows)) }),
+    ])
+    if (!latest()) return
     const failed = values.find(value => value.status === 'rejected')
+    incomplete.current = !!failed
     setError(failed?.status === 'rejected' ? hubFailure(failed.reason) : '')
     setLoading(false); setRevision(value => value + 1)
   }, [])
   useEffect(() => {
     const controller = new AbortController(); lifecycle.current = controller
-    void refreshNvidia()
-    const nvidiaTimer = setInterval(() => { void refreshNvidia() }, 60_000)
     let cursor = '', attempt = 0, refreshTimer: ReturnType<typeof setTimeout> | undefined, progressTimer: ReturnType<typeof setTimeout> | undefined
     const stagedJobs = new Map<string, Job>()
     const flushJobs = () => { progressTimer = undefined; const batch = [...stagedJobs.values()]; stagedJobs.clear(); setJobs(rows => batch.reduce(mergeJob, rows)) }
@@ -94,12 +82,37 @@ export function HubProvider({ host, children }: { host: Host; children: ReactNod
       const timer = setTimeout(done, ms); controller.signal.addEventListener('abort', done, { once: true })
     })
     void (async () => {
+      // Probe only the lightweight capability list during startup. A slow
+      // Windows ACL check must not trigger hardware probes or an SSE retry loop.
+      while (!controller.signal.aborted) {
+        try { await hubApi.capabilities(controller.signal); break }
+        catch (reason) {
+          if (controller.signal.aborted) return
+          const failure = reason as { code?: string; status?: number }
+          // The embedded Studio uses LH_NOT_READY during its own startup and
+          // relies on the existing event-stream reconnect path to recover.
+          if (failure.status !== 503 || failure.code === 'LH_NOT_READY') break
+          if (failure.code !== 'LH_STARTING') {
+            setConnection(failure.code === 'LH_STORAGE_UNSAFE' ? 'unsafe' : failure.code === 'LH_BUSY' ? 'busy' :
+              failure.code === 'LH_STORAGE_FAILED' ? 'storage' : 'failed')
+            return
+          }
+          setConnection('starting')
+          await delay(Math.min(4000, 500 * 2 ** Math.min(attempt++, 3)))
+        }
+      }
+      if (controller.signal.aborted) return
+      attempt = 0
+      setConnection('connecting')
       await refresh()
       while (!controller.signal.aborted) {
         try {
           const response = await hubStream(`/events${cursor ? `?after=${encodeURIComponent(cursor)}` : ''}`, controller.signal)
           if (controller.signal.aborted) break
           setConnection('live'); attempt = 0
+          // Cold start may return 503 before the hub is ready. An idle stream
+          // sends no events to repair that partial initial snapshot.
+          if (incomplete.current) void refresh()
           await readEventStream(response, controller.signal, frame => {
             let value: unknown
             try { value = JSON.parse(frame.data) } catch { return }
@@ -116,8 +129,8 @@ export function HubProvider({ host, children }: { host: Host; children: ReactNod
         await delay(Math.min(15000, 1000 * 2 ** Math.min(attempt++, 4)))
       }
     })()
-    return () => { controller.abort(); operation.current?.abort(); clearInterval(nvidiaTimer); if (refreshTimer) clearTimeout(refreshTimer); if (progressTimer) clearTimeout(progressTimer); lifecycle.current = null; refreshId.current++ }
-  }, [addJob, refresh, refreshNvidia])
+    return () => { controller.abort(); operation.current?.abort(); if (refreshTimer) clearTimeout(refreshTimer); if (progressTimer) clearTimeout(progressTimer); lifecycle.current = null; refreshId.current++ }
+  }, [addJob, refresh])
   const run = useCallback(async <T,>(name: string, action: (signal: AbortSignal) => Promise<T>, apply?: (value: T) => void) => {
     if (operation.current || !lifecycle.current || lifecycle.current.signal.aborted) return
     const controller = new AbortController(); operation.current = controller
@@ -126,7 +139,7 @@ export function HubProvider({ host, children }: { host: Host; children: ReactNod
     catch (reason) { if (!controller.signal.aborted) setToast(hubFailure(reason)) }
     finally { if (operation.current === controller) { operation.current = null; setPending('') } }
   }, [])
-  const value: HubContextValue = { status, capabilities, jobs, loading, error, connection, revision, pending, toast, nvidia, refreshNvidia, refresh, addJob, run,
+  const value: HubContextValue = { status, capabilities, jobs, loading, error, connection, revision, pending, toast, refresh, addJob, run,
     module: id => status?.modules.some(row => row.id === id) === true,
     capability: (id, modelId) => capabilities.find(row => row.id === id && capabilityState(row) !== 'hidden' && (!modelId || row.modelId === modelId)),
     dismiss: () => setToast('') }

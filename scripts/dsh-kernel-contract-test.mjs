@@ -1,7 +1,7 @@
 /**
- * Offline matrix against the two real npm archives, never npm install.
+ * Offline matrix against the three real npm archives, never npm install.
  * node --test scripts/dsh-kernel-contract-test.mjs
- * Archives: .verify/dsh-kernel/dsh-llm-{0.2.2-rc.5,0.3.0-rc.1}.tgz
+ * Archives: .verify/dsh-kernel/dsh-llm-{0.2.2-rc.5,0.3.0-rc.1,0.4.0-alpha.1}.tgz
  * Cordis effects/IPC and dsh-error are minimal host contracts; see architecture.md.
  */
 import assert from 'node:assert/strict'
@@ -22,6 +22,7 @@ const scratch = fs.mkdtempSync(path.join(archiveRoot, 'contracts-'))
 const versions = {
   '0.2.2-rc.5': '3ec97fce9c4f53404277cedcc192c8dc0205c94fcb4d8a87672f44f1b56e13f7',
   '0.3.0-rc.1': 'c613d628ee856e580518ddfd750849dea909c47fbc5c80416e5eeb24b586adae',
+  '0.4.0-alpha.1': '031e2e4ce3ec168aad3f75a888e8984e6b3aea468db156d03ae216f5e7b38e4d',
 }
 const archivesPresent = Object.keys(versions).every(version => fs.existsSync(path.join(archiveRoot, `dsh-llm-${version}.tgz`)))
 const originalFetch = globalThis.fetch
@@ -84,13 +85,14 @@ function adapter() {
   return instance
 }
 
-test('peer metadata keeps legacy pins and accepts both supported kernel lines', () => {
+test('peer metadata keeps legacy pins and accepts all supported kernel lines', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
   const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'))
   for (const name of ['llm', 'commands', 'credentials']) {
     const key = `@deepseek-ai/dsh-${name}`
     assert.ok(pkg.peerDependencies[key].includes('^0.2.2-rc.1'))
     assert.ok(pkg.peerDependencies[key].includes('^0.3.0-rc.1'))
+    assert.ok(pkg.peerDependencies[key].includes('^0.4.0-alpha.1'))
     assert.equal(lock.packages[''].peerDependencies[key], pkg.peerDependencies[key])
   }
   assert.equal(pkg.devDependencies['dsh-llm-legacy'], 'npm:@deepseek-ai/dsh-llm@0.1.5-rc.2')
@@ -120,7 +122,7 @@ for (const version of Object.keys(versions)) {
     assert.equal(typeof kernel.normalizeApiKey, version === '0.2.2-rc.5' ? 'function' : 'undefined')
     assert.equal(typeof kernel.assertUsableApiKey, version === '0.2.2-rc.5' ? 'function' : 'undefined')
     const messages = await import(pathToFileURL(path.join(directory, pkg.exports['./message'].default)).href)
-    if (version === '0.3.0-rc.1') {
+    if (version !== '0.2.2-rc.5') {
       assert.equal(messages.extractTextContent([{ type: 'text', text: 'offline' }, { type: 'text', text: ' contract' }]), 'offline contract')
       assert.equal(typeof messages.uniqueRequestImageRefs, 'function')
     }
@@ -128,6 +130,11 @@ for (const version of Object.keys(versions)) {
     assert.match(type('types/types.d.ts'), /interface GenerateOptions/)
     assert.match(type('types/message.d.ts'), /interface SystemPromptMessageSource/)
     assert.match(type('types/assistant-stream.d.ts'), /class AssistantStreamAccumulator/)
+    if (version === '0.4.0-alpha.1') {
+      assert.match(type('types/brand.d.ts'), /ProviderTraceId/)
+      assert.match(type('types/types.d.ts'), /traceId\?: ProviderTraceId/)
+      assert.ok(fs.existsSync(path.join(directory, 'lib/types/output-cap.d.ts')))
+    }
     const instance = adapter()
     for (const method of Object.getOwnPropertyNames(kernel.LlmAdapter.prototype).filter(name => name !== 'constructor')) {
       assert.equal(typeof instance[method], 'function', `structural adapter must supply ${method}`)
@@ -145,7 +152,15 @@ for (const version of Object.keys(versions)) {
     assert.equal(host.llm.imageRequestPricing(ROUTE_MAIN, 'contract-model').priceImages([{}])[0].visualTokens, 1024)
     assert.equal((await host.llm.listModels(ROUTE_MAIN))[0].id, 'contract-model')
     assert.equal((await host.llm.resolveModelInfo(ROUTE_MAIN, 'contract-model')).context.contextWindow, 131072)
-    if (version === '0.3.0-rc.1') assert.equal(await host.llm.isModelInCatalog(ROUTE_MAIN, 'contract-model'), true)
+    assert.equal((await host.llm.resolveModelInfo(ROUTE_MAIN, 'missing')).context, undefined)
+    const noWindow = { id: 'undisclosed-vision', name: 'Undisclosed', vision: true, declaredMetadata: true }
+    catalog.push(noWindow)
+    try {
+      const unknown = await host.llm.resolveModelInfo(ROUTE_MAIN, noWindow.id)
+      assert.equal(unknown.context, undefined)
+      assert.deepEqual(unknown.inputModalities, ['text', 'image'])
+    } finally { catalog.pop() }
+    if (version !== '0.2.2-rc.5') assert.equal(await host.llm.isModelInCatalog(ROUTE_MAIN, 'contract-model'), true)
     const prepared = await host.llm.prepareCall({ provider: ROUTE_MAIN, model: 'contract-model' })
     const chunks = await Array.fromAsync(prepared.stream({ ...prepared.config, messages: [] }))
     assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'offline contract')
@@ -222,6 +237,80 @@ for (const version of Object.keys(versions)) {
     const denied = await Array.fromAsync(host.llm.stream({ provider: 'trae', model: 'auto', messages: [] }))
     assert.equal(denied.at(-1)?.reason?.failure?.code, 'MISSING_CREDENTIAL')
     assert.ok(credentialReads.includes('TRAE_ACCESS_TOKEN'), 'TRAE must resolve its declared credential reference')
+    // #1392: exercise the mounted plugin with the real kernel's prepareCall path.
+    // The only credentials and responses are in-memory fixtures.
+    const credentials = host.services.get('credentials')
+    const resolve = credentials.resolve
+    const offline = globalThis.fetch
+    const calls = []
+    let limit = false
+    try {
+      credentials.resolve = async ref => ref === 'TRAE_ACCESS_TOKEN' ? { value: JSON.stringify({
+        access_token: 'fixture', uid: 'fixture', device_id: 'fixture', machine_id: 'fixture',
+      }) } : resolve(ref)
+      globalThis.fetch = async (url, init) => {
+        if (!new URL(url).pathname.endsWith('_chat')) return offline(url, init)
+        calls.push(JSON.parse(init.body))
+        if (limit) return Response.json({ code: 4011, message: 'slow down' }, { status: 403, headers: { 'Retry-After': '45' } })
+        const frame = (event, data) => 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'
+        const first = calls.length === 1
+        return new Response(frame('output', first ? { reasoning_content: 'fixture draft' } : { response: 'fixture answer' })
+          + frame('token_usage', { prompt_tokens: 60, completion_tokens: first ? 16_000 : 4, reasoning_tokens: first ? 16_000 : 0 })
+          + frame('done', { finish_reason: 'stop' }), { headers: { 'content-type': 'text/event-stream' } })
+      }
+      const prepared = await host.llm.prepareCall({ provider: 'trae', model: 'deepseek-v4.1-flash-1214', maxTokens: 32_000 })
+      const chunks = await Array.fromAsync(prepared.stream({ ...prepared.config, messages: [
+        { role: 'user', content: [{ type: 'text', text: 'question' }] },
+      ] }))
+      assert.deepEqual(calls.map(call => call.max_tokens), [32_000, 8192], JSON.stringify(chunks.at(-1)))
+      assert.notDeepEqual(calls[0].messages, calls[1].messages)
+      assert.equal(chunks.find(row => row.type === 'text-delta')?.text, 'fixture answer')
+      assert.deepEqual(chunks.filter(row => row.type === 'usage').map(row => row.usage.outputTokens), [16_004])
+      assert.deepEqual(chunks.filter(row => row.type === 'finish').map(row => row.reason.kind), ['stop'])
+      limit = true
+      const denied = await Array.fromAsync(host.llm.stream({ provider: 'trae', model: 'deepseek-v4.1-flash-1214', messages: [] }))
+      assert.equal(calls.length, 3, 'a rate refusal must not trigger another continuation or token refresh')
+      assert.equal(denied.at(-1).reason.failure.code, 'RATE_LIMIT')
+      assert.equal(denied.at(-1).reason.failure.status, 403, 'preserve the original HTTP status from the kernel error')
+      assert.equal(denied.at(-1).reason.failure.providerRetryAfterMs, 45_000)
+      // Exercise the generated pack, including a cache-only prefix before the final prompt count.
+      for (const [frames, hit] of [
+        [[{ prompt_tokens: 20, completion_tokens: 5, cache_read_input_tokens: 10,
+          prompt_tokens_details: { cached_tokens: 30 }, usage: { cache_read_input_tokens: 10 } }], 10],
+        [[{ cache_read_input_tokens: 10 }, { cache_read_input_tokens: 15 }, { prompt_tokens: 20, completion_tokens: 5 }], 15],
+      ]) {
+        let requests = 0
+        globalThis.fetch = async (url, init) => {
+          if (!new URL(url).pathname.endsWith('_chat')) return offline(url, init)
+          requests++
+          const frame = (event, data) => 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'
+          return new Response(frame('output', { response: 'answer' }) + frames.map(row => frame('token_usage', row)).join('')
+            + frame('done', { finish_reason: 'stop' }), { headers: { 'content-type': 'text/event-stream' } })
+        }
+        const chunks = await Array.fromAsync(host.llm.stream({ provider: 'trae', model: 'deepseek-v4.1-flash-1214', messages: [] }))
+        assert.equal(requests, 1)
+        assert.equal(chunks.at(-1).reason.kind, 'stop')
+        assert.deepEqual(chunks.filter(row => row.type === 'usage').map(({ usage }) =>
+          [usage.inputTokens, usage.cacheReadTokens ?? 0, usage.outputTokens, usage.totalTokens]), [[20 - hit, hit, 5, 25]])
+      }
+      for (const model of ['glm-5', 'deepseek-v4.1-flash-1214']) {
+        for (const prefix of [{ response: 'partial' }, { tool_calls: [{ index: 0, id: 'fixture', function: { name: 'read', arguments: '{}' } }] }]) {
+          let requests = 0
+          globalThis.fetch = async (url, init) => {
+            if (!new URL(url).pathname.endsWith('_chat')) return offline(url, init)
+            requests++
+            return new Response('event: output\ndata: ' + JSON.stringify(prefix)
+              + '\n\nevent: error\ndata: {"msg":"HTTP 429 Too Many Requests"}\n\n', { headers: { 'content-type': 'text/event-stream' } })
+          }
+          const call = await host.llm.prepareCall({ provider: 'trae', model, maxTokens: 32_000 })
+          const chunks = await Array.fromAsync(call.stream({ ...call.config, messages: [] }))
+          const failure = chunks.at(-1).reason.failure
+          assert.equal(failure.code, 'STREAM_CUT')
+          assert.equal(kernel.resolveRetryPolicy(undefined, 'trae').retryableCodes.includes(failure.code), false)
+          assert.equal(requests, 1)
+        }
+      }
+    } finally { credentials.resolve = resolve; globalThis.fetch = offline }
     assert.equal(host.logs.some(line => /without inject|an llm\/adapters-updated listener failed|free-channel pack unavailable/.test(line)), false, host.logs.join('\n'))
     bridge.dispose()
     await host.close()

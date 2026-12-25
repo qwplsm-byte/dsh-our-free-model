@@ -8,6 +8,9 @@ import { createApiRoutes } from '../index.js'
 import { createManagement } from '../packages/standalone/management.mjs'
 import { startStandalone } from '../packages/standalone/service.mjs'
 import { createOptionalWorkbench } from '../src/plugin-platform/dist/host.mjs'
+import { PROVIDERS } from '../src/providers/index.js'
+import { pausedProvider } from '../src/eac-compat.js'
+import { isDeniedChannel } from '../src/magpie-policy.js'
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-workbench-http-'))
 const previousRegistry = process.env.OFM_EXTENSIONS_REGISTRY
@@ -73,7 +76,12 @@ async function aliasHost(kind, optionalWorkbench) {
 try {
   upstream.listen(0, '127.0.0.1')
   await once(upstream, 'listening')
-  service = await startStandalone({ dataDir: path.join(scratch, 'data'), port: 0, refresh: false,
+  const dataDir = path.join(scratch, 'data')
+  fs.mkdirSync(dataDir, { mode: 0o700 })
+  const retired = 'eac_models/eac/nemotron-3-ultra'
+  const mixed = { id: 'combo:mixed', name: 'Mixed', models: [retired, 'glm-5.3-flash-free'], strategy: 'smart', enabled: true }
+  fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({ combos: [mixed] }), { mode: 0o600 })
+  service = await startStandalone({ dataDir, port: 0, refresh: false,
     subscriptionOptions: { home: path.join(scratch, 'empty-home') }, workbenchOptions: { env: { PATH: '' }, home: scratch },
     logger: { info() {}, warn() {} },
   })
@@ -118,6 +126,66 @@ try {
         headers: { authorization: `Bearer ${key}`, origin: 'http://hostile.invalid' },
       })).status, 403)
     }
+    const sensitiveRoutes = [
+      ['GET', '/lan/key'],
+      ['POST', '/lan/key/rotate'],
+      ['GET', '/key'],
+      ['POST', '/key/rotate'],
+      ['GET', '/token-saver'],
+      ['POST', '/token-saver'],
+      ['POST', '/token-saver/headroom-test'],
+      ['POST', '/local-optimize'],
+      ['POST', '/lane/echo'],
+      ['POST', '/lane/clear'],
+    ]
+    for (const [method, route] of sensitiveRoutes) {
+      const body = method === 'POST' ? '{}' : undefined
+      const bearer = await fetch(service.url + '/api/management' + route, {
+        method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body,
+      })
+      assert.equal(bearer.status, 403, `inference bearer must not call ${method} ${route}`)
+      const low = await fetch(service.url + '/api/management' + route, {
+        method, headers: { cookie: inferenceCookie, 'content-type': 'application/json' }, body,
+      })
+      assert.equal(low.status, 403, `inference-key session must not call ${method} ${route}`)
+    }
+    const sensitiveSettings = [
+      { egress: { enabled: false } },
+      { freeLane: { proxies: [] } },
+      { standaloneLanEnabled: true },
+      { enabled: false },
+    ]
+    for (const patch of sensitiveSettings) {
+      const bearer = await fetch(service.url + '/api/management/settings', {
+        method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(patch),
+      })
+      assert.equal(bearer.status, 403, `inference bearer must not change security setting ${Object.keys(patch)[0]}`)
+      const low = await fetch(service.url + '/api/management/settings', {
+        method: 'POST', headers: { cookie: inferenceCookie, 'content-type': 'application/json' }, body: JSON.stringify(patch),
+      })
+      assert.equal(low.status, 403, `inference-key session must not change security setting ${Object.keys(patch)[0]}`)
+    }
+    for (const headers of [{ authorization: `Bearer ${key}` }, { cookie: inferenceCookie }]) {
+      const toggle = await fetch(service.url + '/api/management/channels/rpc', {
+        method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ method: 'gateway.setEnabled', payload: { enabled: false } }),
+      })
+      assert.equal(toggle.status, 403, 'non-privileged caller must not toggle the inference gateway')
+      const backup = await fetch(service.url + '/api/management/channels/rpc', {
+        method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ method: 'backup.export', payload: {} }),
+      })
+      assert.equal(backup.status, 403, 'non-privileged caller must not export channel credentials')
+    }
+    assert.equal((await fetch(service.url + '/api/management/settings', {
+      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ hiddenModelIds: [] }),
+    })).status, 200, 'documented ordinary model visibility settings remain available')
+    assert.equal((await fetch(service.url + '/api/management/summary', {
+      headers: { authorization: `Bearer ${key}` },
+    })).status, 200, 'read-only summary remains available to the inference key')
+    assert.equal((await call('/api/management/models/refresh', { probe: 'invalid' })).status, 400,
+      'the non-probing refresh route stays reachable to the inference key without triggering an upstream refresh')
     assert.equal((await call('/v1/models', undefined, true)).status, 200)
     assert.equal((await fetch(service.url + '/v1/models', { headers: { authorization: `Bearer ${managementKey}` } })).status, 401)
     assert.equal(JSON.stringify((await api('/summary')).body).includes(managementKey), false)
@@ -137,9 +205,22 @@ try {
     assert.equal(second.body.acknowledged, true, 'the acknowledgement persists')
     assert.equal((await api('/disclaimer', undefined, false)).status, 401, 'the copy is not public')
   })
-  await check('provider directory exposes every preset with no stored secret', async () => {
+  await check('provider directory exposes only user-managed presets with no stored secret', async () => {
     const before = await api('/providers')
-    assert.equal(before.body.registry.length, 77)
+    const expectedIds = PROVIDERS
+      .filter(row => !pausedProvider(row.id)
+        && !isDeniedChannel(row.id, `${row.name} ${row.notes ?? ''} ${row.baseUrl ?? ''}`)
+        && row.id !== 'ofm_local')
+      .map(row => row.id)
+      .sort()
+    assert.deepEqual(before.body.registry.map(row => row.id).sort(), expectedIds,
+      'provider directory must exactly project the active registry minus paused, denied and local-only entries')
+    assert.equal(before.body.registry.some(row => row.id === 'eac_models'), false)
+    for (const action of ['save', 'test', 'discover', 'remove']) {
+      const paused = await api('/providers/' + action, { providerId: 'eac_models' })
+      assert.equal(paused.status, 503)
+      assert.deepEqual(paused.body, { code: 'eac_service_unavailable', error: 'EAC 模型服务升级中，暂时不可用' })
+    }
     assert.deepEqual(before.body.configured, {})
     const saved = await api('/providers/save', { providerId: 'deepseek', apiKey: 'isolated-provider-secret', enabled: true, models: ['http-test'] })
     assert.equal(saved.status, 200)
@@ -190,6 +271,29 @@ try {
     assert.equal((await api('/workbench/clients/save', { id: 'codex', executable: process.execPath, cwd: scratch, mode: 'gateway' })).status, 200)
     assert.equal((await api('/workbench/clients/launch', { id: 'codex' })).status, 409)
     assert.equal((await api('/workbench/clients/save', { id: 'codex', args: ['arbitrary'] })).status, 400)
+    const archived = 'eac_models/eac/nemotron-3-ultra'
+    assert.equal((await api('/workbench/clients/save', { id: 'codex', model: archived })).status, 200)
+    const stored = (await api('/workbench')).body.clients.find(client => client.id === 'codex')
+    assert.equal(stored.model, archived)
+    assert.equal(stored.modelPaused, true)
+    assert.equal((await api('/workbench/clients/launch', { id: 'codex' })).status, 409)
+  })
+  await check('a saved mixed route stays editable but cannot launch or preview just its healthy sibling', async () => {
+    const routing = (await api('/routing')).body
+    assert.ok(routing.models.some(row => row.id === mixed.models[1]))
+    assert.ok(!routing.models.some(row => row.id === mixed.id || row.id === retired))
+    assert.deepEqual(routing.combos.find(row => row.id === mixed.id).models, mixed.models)
+    assert.deepEqual(new Set(routing.paused), new Set([mixed.id, retired]))
+    const preview = await api('/routing/preview', { models: mixed.models, strategy: 'smart' })
+    assert.equal(preview.status, 200)
+    assert.deepEqual(preview.body, { capacity: null, order: [] })
+    assert.equal((await api('/workbench/clients/save', { id: 'codex', model: mixed.id })).status, 200)
+    assert.equal((await api('/workbench')).body.clients.find(client => client.id === 'codex').modelPaused, true)
+    assert.equal((await api('/workbench/clients/launch', { id: 'codex' })).status, 409)
+    const edited = await api('/routing/save', { combo: { ...mixed, models: mixed.models.slice(1), stickyLimit: 1 } })
+    assert.equal(edited.status, 200)
+    assert.ok(edited.body.usable.some(row => row.id === mixed.id))
+    assert.deepEqual((await api('/routing')).body.paused, [])
   })
   await check('routing CRUD publishes groups, previews capacities and rejects recursive membership', async () => {
     const model = (await api('/summary')).body.catalog.find(row => row.channel !== 'combo').id

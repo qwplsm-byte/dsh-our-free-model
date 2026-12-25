@@ -10,6 +10,126 @@ const ENGINE_BINARY = /^vendor\/magpie\/bin\/magpie-(?:win32-(?:x64|arm64)\.exe|
 const LOCKED_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
 const SHA_RE = /^[0-9a-f]{64}$/
 
+// Windows Node 24 can abort the process (0xC0000409) inside
+// fs.rmSync(path, { recursive: true }) when the path contains certain
+// non-ASCII characters. Walk the tree with the safe non-recursive primitives.
+function removeEntry(target) {
+  let stat
+  try { stat = fs.lstatSync(target) } catch (error) {
+    if (error?.code === 'ENOENT') return
+    throw error
+  }
+  if (stat.isDirectory() && !stat.isSymbolicLink()) {
+    for (const name of fs.readdirSync(target)) removeEntry(path.join(target, name))
+    fs.rmdirSync(target)
+    return
+  }
+  fs.unlinkSync(target)
+}
+
+function removeSync(target, { recursive = false, force = false } = {}) {
+  if (typeof target !== 'string' || target.length === 0) throw new TypeError('removeSync requires a non-empty path')
+  let stat
+  try { stat = fs.lstatSync(target) } catch (error) {
+    if (force && error?.code === 'ENOENT') return
+    throw error
+  }
+  if (stat.isDirectory() && !stat.isSymbolicLink() && !recursive) {
+    throw Object.assign(new Error(`EISDIR: illegal operation on a directory, rmdir '${target}'`), { code: 'EISDIR' })
+  }
+  try {
+    removeEntry(target)
+  } catch (error) {
+    if (force && error?.code === 'ENOENT') return
+    throw error
+  }
+}
+
+function updateFailure(code, message, cause, details = {}) {
+  const recovery = code === 'UPDATE_ROLLBACK_INCOMPLETE'
+    ? 'Close the host and its Magpie child processes, retain the verified rollback directory, reinstall an official release into the plugin directory, then restart the host.'
+    : 'Close the host and its Magpie child processes, restart the host, then retry the update. For a 3.0.1 client, install an official release with the host closed to replace the old upgrader.'
+  return Object.assign(new Error(`${code}: ${message}. Recovery: ${recovery}`, { cause }), { code, recovery, ...details })
+}
+
+// The recovery entry and the updater constructor both need a synchronous guard.
+// As with the standalone service, only ESRCH proves the owner has gone away.
+// Publish a *unique* claim before scanning peers. On a local filesystem two
+// racers may both back off, but the later publication must see the first if
+// it is still held. Reaping a dead owner's name cannot unlink a new lease.
+// A directory name publishes the PID atomically, even across a SIGKILL.
+function ownerExited(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try { process.kill(pid, 0) } catch (error) { return error.code === 'ESRCH' }
+  return false
+}
+
+function acquireUpgradeGuard(pkgDir, dataDir) {
+  const owned = []
+  const release = () => {
+    for (const claim of owned.splice(0)) {
+      try { fs.rmdirSync(claim) } catch { /* never remove unknown contents */ }
+    }
+  }
+  try {
+    makeDirectory(dataDir)
+    for (const dir of new Set([fs.realpathSync(pkgDir), fs.realpathSync(dataDir)])) {
+      const prefix = '.ofm-upgrade-lock-'
+      const name = prefix + process.pid + '-' + crypto.randomUUID()
+      const claim = path.join(dir, name)
+      fs.mkdirSync(claim, { mode: 0o700 })
+      owned.push(claim)
+      for (const other of fs.readdirSync(dir)) {
+        if (other === name || !other.startsWith(prefix)) continue
+        const match = /^(\d+)-[0-9a-f-]{36}$/.exec(other.slice(prefix.length))
+        if (!match || !ownerExited(Number(match[1]))) {
+          // A reused PID keeps a dead owner's claim looking alive. Tell the
+          // user the one safe manual step instead of reaping it ourselves.
+          throw Object.assign(new Error('an upgrade is already running (upgrade in progress). '
+            + 'If no DSH window or other OFM host is open, a closed process left this lock: '
+            + `remove the ${other} folder in ${dir} and retry`), { code: 'OFM_UPGRADE_BUSY' })
+        }
+        try { fs.rmdirSync(path.join(dir, other)) } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+        }
+      }
+    }
+    return release
+  } catch (error) {
+    release()
+    throw error
+  }
+}
+
+// Node can flush regular files on Windows but cannot portably fsync a
+// directory there or request MOVEFILE_WRITE_THROUGH. Even POSIX fsync does
+// not guarantee that a device has drained its volatile write cache.
+function syncPath(file, directory = false) {
+  if (directory && process.platform === 'win32') return
+  const fd = fs.openSync(file, process.platform === 'win32' ? 'r+' : 'r')
+  try { fs.fsyncSync(fd) }
+  finally { fs.closeSync(fd) }
+}
+
+function syncParent(file) {
+  syncPath(path.dirname(file), true)
+}
+
+function makeDirectory(dir) {
+  const first = fs.mkdirSync(dir, { recursive: true })
+  if (first) {
+    for (let current = path.resolve(dir); ; current = path.dirname(current)) {
+      syncParent(current)
+      if (current === path.resolve(first) || current === path.dirname(current)) break
+    }
+  }
+}
+
+function syncCreatedFile(file) {
+  syncPath(file)
+  syncParent(file)
+}
+
 function sha256(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex')
 }
@@ -53,11 +173,32 @@ const PLUGIN_SDK_RUNTIME_FILES = [
 ]
 const PLUGIN_SDK_RUNTIME_SET = new Set(PLUGIN_SDK_RUNTIME_FILES)
 const PLUGIN_SDK_GENERATED = 'packages/plugin-sdk/generated'
+// Runtime package trees deliberately excluded from the general package walk.
+// Keep this list scoped to shipped owner roots so development caches and
+// generated build trees cannot silently join the backup or deletion sweep.
+const PACKAGE_RUNTIME_DIRS = [
+  'packages/local-hub',
+  'packages/standalone/web',
+  'packages/plugin-studio/web',
+]
+const PACKAGE_RUNTIME_FILES = [
+  'packages/standalone/workbench.mjs',
+  'packages/standalone/library.mjs',
+  'packages/standalone/embeddings-forward.mjs',
+  'packages/standalone/release-notes.mjs',
+  'packages/standalone/client-terminal.mjs',
+  'packages/standalone/open-external.mjs',
+]
+const PACKAGE_RUNTIME_FILE_SET = new Set(PACKAGE_RUNTIME_FILES)
+const LEGACY_PAYLOAD_DIRS = ['vendor/magpie/bin', 'src/engine-parts', 'vendor/magpie/engine-parts']
+const isLegacyPayload = rel => LEGACY_PAYLOAD_DIRS.some(directory => rel.startsWith(`${directory}/`))
 const NATIVE_BUNDLE_ARCHIVE = /^bundle-[0-9a-f]{64}\.json\.gz$/
 const isGeneratedSdkFile = name => name !== '' && !name.includes('/') && !name.startsWith('.')
   && !name.endsWith('.ofm-new') && !name.endsWith('.ofm-old')
 const isShippedPackageRuntimeFile = rel => PLUGIN_SDK_RUNTIME_SET.has(rel)
   || (rel.startsWith(`${PLUGIN_SDK_GENERATED}/`) && isGeneratedSdkFile(rel.slice(PLUGIN_SDK_GENERATED.length + 1)))
+  || PACKAGE_RUNTIME_FILE_SET.has(rel)
+  || PACKAGE_RUNTIME_DIRS.some(directory => rel.startsWith(`${directory}/`))
 
 // Resolve the chosen package directory once. Links outside that directory
 // are normal on macOS and on Windows profiles redirected through a junction.
@@ -66,7 +207,7 @@ function existingPackageRoot(dir) {
 }
 
 function createPackageRoot(dir) {
-  fs.mkdirSync(dir, { recursive: true })
+  makeDirectory(dir)
   return fs.realpathSync(dir)
 }
 
@@ -131,6 +272,110 @@ function listContainedRuntimeDir(realRoot, dirRel, matchName) {
   return out
 }
 
+const regexSpecial = character => /[.+^${}()|[\]\\]/.test(character)
+
+function globBody(entry) {
+  let pattern = ''
+  for (let index = 0; index < entry.length; index += 1) {
+    const character = entry[index]
+    if (character === '*') {
+      if (entry[index + 1] === '*') {
+        index += 1
+        if (entry[index + 1] === '/') { index += 1; pattern += '(?:.*/)?' }
+        else pattern += '.*'
+      } else pattern += '[^/]*'
+    } else if (character === '?') pattern += '[^/]'
+    else if (character === '[') {
+      const end = entry.indexOf(']', index + 1)
+      if (end > index + 1) {
+        let content = entry.slice(index + 1, end)
+        if (content.startsWith('!')) content = `^${content.slice(1)}`
+        pattern += `[${content.replace(/\\/g, '\\\\')}]`
+        index = end
+      } else pattern += '\\['
+    } else if (character === '{') {
+      let depth = 0, end = -1
+      for (let cursor = index; cursor < entry.length; cursor += 1) {
+        if (entry[cursor] === '{') depth += 1
+        else if (entry[cursor] === '}') { depth -= 1; if (depth === 0) { end = cursor; break } }
+      }
+      if (end > index + 1) {
+        pattern += `(?:${entry.slice(index + 1, end).split(',').map(globBody).join('|')})`
+        index = end
+      } else pattern += '\\{'
+    } else pattern += regexSpecial(character) ? `\\${character}` : character
+  }
+  return pattern
+}
+
+const globPattern = entry => new RegExp(`^${globBody(entry)}$`)
+
+function createAllowMatcher(realRoot, entries, { exact = [], prefixes = [], patterns = [] } = {}) {
+  const allowedExact = new Set(exact)
+  const allowedPrefixes = new Set(prefixes)
+  const allowedPatterns = [...patterns]
+  const excluded = []
+  for (const raw of entries) {
+    const normalized = raw.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '')
+    if (!normalized || normalized.startsWith('/') || normalized.split('/').includes('..')) continue
+    const negated = normalized.startsWith('!')
+    const entry = negated ? normalized.slice(1) : normalized
+    if (!entry) continue
+    if (/[*?[\]{}]/.test(entry)) {
+      const body = globBody(entry)
+      if (negated) excluded.push(new RegExp(`^${body}(?:/.*)?$`))
+      else allowedPatterns.push(new RegExp(`^${body}$`))
+      continue
+    }
+    let found = null
+    try { found = inspectPackagePath(realRoot, entry) } catch { /* ignore invalid manifest path */ }
+    if (negated) {
+      excluded.push(new RegExp(`^${globBody(entry)}(?:/.*)?$`))
+      continue
+    }
+    if (found?.stat.isDirectory()) allowedPrefixes.add(`${entry}/`)
+    else if (found?.stat.isFile()) allowedExact.add(entry)
+  }
+  return rel => !excluded.some(pattern => pattern.test(rel))
+    && (allowedExact.has(rel) || [...allowedPrefixes].some(prefix => rel.startsWith(prefix))
+      || allowedPatterns.some(pattern => pattern.test(rel)))
+}
+
+/** Source checkouts carry development files beside the shipped runtime. Limit
+ *  every shipped path to the explicit `package.json#files` entries (plus the
+ *  runtime lists maintained above) so a future upgrade cannot classify tests,
+ *  docs or local fixtures anywhere in the tree as obsolete. */
+function declaredRuntimeAllowlists(realRoot) {
+  if (!isSourceCheckout(realRoot)) return null
+  let entries
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(realRoot, 'package.json'), 'utf8'))
+    if (!Array.isArray(pkg?.files)) return null
+    entries = pkg.files.filter(entry => typeof entry === 'string')
+  } catch { return null }
+  const includes = createAllowMatcher(realRoot, entries, {
+    exact: ['package.json', ...VENDOR_RUNTIME_FILES, ...PLUGIN_SDK_RUNTIME_FILES, ...PACKAGE_RUNTIME_FILES],
+    prefixes: ['packages/standalone/web/', 'packages/plugin-studio/web/', `${PLUGIN_SDK_GENERATED}/`],
+    patterns: [/^vendor\/ofm-native\/bundle-[0-9a-f]{64}\.json\.gz$/],
+  })
+  const dirs = new Map(PACKAGE_RUNTIME_DIRS.map(directory => {
+    const scoped = entries.filter(entry => {
+      const bare = entry.startsWith('!') ? entry.slice(1) : entry
+      return bare === directory || bare.startsWith(`${directory}/`)
+    })
+    const hasNegations = scoped.some(entry => entry.startsWith('!'))
+    const whole = !hasNegations && scoped.some(entry => {
+      if (entry === directory) return true
+      if (/[*?[\]{}]/.test(entry)) return false
+      try { return inspectPackagePath(realRoot, entry)?.stat.isDirectory() === true } catch { return false }
+    })
+    if (whole) return [directory, null]
+    if (scoped.length === 0) return [directory, () => false]
+    return [directory, createAllowMatcher(realRoot, scoped)]
+  }))
+  return { includes, dirs }
+}
+
 /**
  * Walk a directory into relative file paths, skipping release scratch files and
  * anything that belongs to the repository rather than to the package.
@@ -143,14 +388,17 @@ function listPackageFiles(dir) {
   const out = []
   const realRoot = existingPackageRoot(dir)
   if (realRoot === null) return out
+  const runtimePlan = declaredRuntimeAllowlists(realRoot)
+  const runtimeAllowlists = runtimePlan?.dirs ?? null
   const visit = (current, rel) => {
     for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
       if (entry.name.endsWith('.ofm-new') || entry.name.endsWith('.ofm-old')) continue
       if (rel === '' && (entry.name.startsWith('.') || REPOSITORY_SCAFFOLDING.includes(entry.name))) continue
       const child = path.join(current, entry.name)
       const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`
+      if (LEGACY_PAYLOAD_DIRS.includes(childRel)) continue
       if (entry.isDirectory()) visit(child, childRel)
-      else if (entry.isFile()) out.push(childRel)
+      else if (entry.isFile() && (!runtimePlan || runtimePlan.includes(childRel))) out.push(childRel)
     }
   }
   visit(realRoot, '')
@@ -158,10 +406,57 @@ function listPackageFiles(dir) {
     const found = inspectPackagePath(realRoot, rel)
     if (found?.stat.isFile()) out.push(rel)
   }
-  out.push(...listContainedRuntimeDir(realRoot, 'vendor/magpie/bin', name => ENGINE_BINARY.test(`vendor/magpie/bin/${name}`)))
+  for (const directory of PACKAGE_RUNTIME_DIRS) {
+    out.push(...listContainedRuntimeTree(realRoot, directory, runtimeAllowlists?.get(directory) ?? null))
+  }
+  for (const rel of PACKAGE_RUNTIME_FILES) {
+    const found = inspectPackagePath(realRoot, rel)
+    if (found?.stat.isFile()) out.push(rel)
+  }
   out.push(...listContainedRuntimeDir(realRoot, 'vendor/ofm-native', name => NATIVE_BUNDLE_ARCHIVE.test(name)))
   out.push(...listContainedRuntimeDir(realRoot, PLUGIN_SDK_GENERATED, isGeneratedSdkFile))
-  return out
+  return [...new Set(out)]
+}
+
+function listContainedRuntimeTree(realRoot, directory, allowed = null) {
+  const found = inspectPackagePath(realRoot, directory)
+  if (!found?.stat.isDirectory()) return []
+  const files = []
+  const accepts = typeof allowed === 'function' ? allowed : null
+  const visit = relative => {
+    const current = inspectPackagePath(realRoot, relative)
+    if (!current?.stat.isDirectory()) return
+    for (const entry of fs.readdirSync(current.path, { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules'
+        || entry.name.endsWith('.ofm-new') || entry.name.endsWith('.ofm-old')) continue
+      const child = `${relative}/${entry.name}`
+      const target = inspectPackagePath(realRoot, child)
+      if (target?.stat.isDirectory()) visit(child)
+      else if (target?.stat.isFile() && (!accepts || accepts(child))) files.push(child)
+    }
+  }
+  visit(directory)
+  return files
+}
+
+// Linked worktrees have a .git file, ordinary checkouts a directory. Neither
+// should lose tracked engine assets just because the npm file list omits them.
+function isSourceCheckout(realRoot) {
+  return fs.lstatSync(path.join(realRoot, '.git'), { throwIfNoEntry: false }) !== undefined
+}
+
+function listLegacyPayloadFiles(realRoot) {
+  if (realRoot === null || isSourceCheckout(realRoot)) return []
+  const files = []
+  const visit = rel => {
+    const found = assertSafePackageTarget(realRoot, rel)
+    if (found?.stat.isFile()) files.push(rel)
+    else if (found?.stat.isDirectory()) {
+      for (const name of fs.readdirSync(found.path)) visit(`${rel}/${name}`)
+    }
+  }
+  for (const directory of LEGACY_PAYLOAD_DIRS) visit(directory)
+  return files
 }
 
 function obsoletePackageFiles(realRoot, kept) {
@@ -187,17 +482,20 @@ async function backupPackage(pkgDir, backupDir) {
   const previous = `${backupDir}.previous-${crypto.randomUUID()}`
   let movedPrevious = false
   try {
-    fs.mkdirSync(pending, { recursive: true })
+    makeDirectory(pending)
     for (const file of snapshot.files) {
       const target = path.join(pending, ...file.path.split('/'))
-      fs.mkdirSync(path.dirname(target), { recursive: true })
+      makeDirectory(path.dirname(target))
       fs.copyFileSync(path.join(realPkgRoot, ...file.path.split('/')), target)
+      syncCreatedFile(target)
     }
     verifySnapshot(pending, snapshot)
     // Detect edits during backup too: the copy must describe the preimage
     // that is actually about to be replaced.
     verifySnapshot(realPkgRoot, snapshot)
-    fs.writeFileSync(path.join(pending, '.ofm-backup.json'), JSON.stringify(snapshot))
+    const receipt = path.join(pending, '.ofm-backup.json')
+    fs.writeFileSync(receipt, JSON.stringify(snapshot))
+    syncCreatedFile(receipt)
     if (fs.existsSync(backupDir)) {
       await renameWithRetry(backupDir, previous)
       movedPrevious = true
@@ -210,11 +508,11 @@ async function backupPackage(pkgDir, backupDir) {
     }
     // Failure to clean an older copy does not invalidate the new verified copy.
     if (movedPrevious) {
-      try { fs.rmSync(previous, { recursive: true, force: true }) } catch { /* retain it */ }
+      try { removeSync(previous, { recursive: true, force: true }) } catch { /* retain it */ }
     }
     return snapshot.files.length
   } finally {
-    try { fs.rmSync(pending, { recursive: true, force: true }) } catch { /* retain it */ }
+    try { removeSync(pending, { recursive: true, force: true }) } catch { /* retain it */ }
   }
 }
 
@@ -270,7 +568,8 @@ function backupSnapshot(backupDir, receiptHash) {
   const runtimeSnapshot = {
     files: snapshot.files.filter(file => {
       const top = file.path.split('/', 1)[0]
-      return top !== 'scripts' && top !== 'tests' && (top !== 'packages' || isShippedPackageRuntimeFile(file.path))
+      return !isLegacyPayload(file.path) && top !== 'scripts' && top !== 'tests'
+        && (top !== 'packages' || isShippedPackageRuntimeFile(file.path))
     }),
   }
   verifySnapshot(backupDir, runtimeSnapshot)
@@ -301,6 +600,9 @@ function restoreBackup(backupDir, pkgDir, transaction) {
     // follow a redirected scratch path or use it as a rollback source.
     for (const rel of installed) pendingInstallFile(realPkgRoot, rel + '.ofm-new')
     for (const rel of installed) removePending(realPkgRoot, rel)
+    for (const rel of [transaction.candidate, transaction.trial]) {
+      if (rel && pendingInstallFile(realPkgRoot, rel)) fs.unlinkSync(path.join(realPkgRoot, rel))
+    }
   }
   realPkgRoot ??= createPackageRoot(pkgDir)
   const failures = []
@@ -322,7 +624,13 @@ function restoreBackup(backupDir, pkgDir, transaction) {
         // before it can load the recovery entry.
         const pending = stageReplacement(realPkgRoot, file.path, source, file.sha256, '.ofm-old')
         fs.renameSync(pending, target)
-      } else copyIntoPackage(source, target)
+        syncParent(target)
+      } else {
+        copyIntoPackage(source, target, realPkgRoot, file)
+        if (fs.statSync(target).size !== file.size || sha256File(target) !== file.sha256) {
+          throw new Error(`restored hash drift for ${file.path}`)
+        }
+      }
     } catch (error) { failures.push(`${file.path} (${error?.message ?? error})`) }
   }
   // Restore first. Deleting every installed file before copying made a denied
@@ -331,7 +639,9 @@ function restoreBackup(backupDir, pkgDir, transaction) {
     for (const rel of obsolete) {
       try {
         assertSafePackageTarget(realPkgRoot, rel)
-        fs.rmSync(path.join(realPkgRoot, ...rel.split('/')), { force: true })
+        const target = path.join(realPkgRoot, ...rel.split('/'))
+        fs.rmSync(target, { force: true })
+        syncParent(target)
       }
       catch (error) { failures.push(`${rel} (${error?.message ?? error})`) }
     }
@@ -342,30 +652,56 @@ function restoreBackup(backupDir, pkgDir, transaction) {
       verifySnapshot(realPkgRoot, snapshot, true)
       assertSafePackageTarget(realPkgRoot, entry.path)
       fs.renameSync(pending, path.join(realPkgRoot, entry.path))
+      syncParent(pending)
     }
     verifySnapshot(realPkgRoot, snapshot)
   } catch (error) { failures.push(String(error?.message ?? error)) }
-  if (failures.length > 0) throw new Error(`rollback incomplete: ${failures.slice(0, 3).join('; ')}${failures.length > 3 ? ` +${failures.length - 3} more` : ''}`)
+  if (failures.length > 0) throw updateFailure('UPDATE_ROLLBACK_INCOMPLETE', `rollback incomplete: ${failures.slice(0, 3).join('; ')}${failures.length > 3 ? ` +${failures.length - 3} more` : ''}`)
 }
 
-function copyIntoPackage(source, target) {
-  fs.mkdirSync(path.dirname(target), { recursive: true })
+function copyIntoPackage(source, target, realRoot, file) {
+  makeDirectory(path.dirname(target))
+  const pendingRel = `${file.path}.ofm-new`
+  const pending = `${target}.ofm-new`
+  const stale = pendingInstallFile(realRoot, pendingRel)
+  if (stale !== null) fs.rmSync(stale.path, { force: true })
+  let cleanPending = false
   try {
-    fs.copyFileSync(source, target)
-  } catch (error) {
-    if (!LOCKED_CODES.has(error?.code)) throw error
-    const stat = fs.statSync(target, { throwIfNoEntry: false })
-    if (!stat?.isFile()) throw error
-    try { fs.chmodSync(target, stat.mode | 0o200) } catch { throw error }
     try {
-      fs.copyFileSync(source, target)
-    } catch (retryError) {
-      try { fs.chmodSync(target, stat.mode) } catch (modeError) {
-        throw new Error(`${retryError?.message ?? retryError}; restoring file permissions failed (${modeError?.message ?? modeError})`, { cause: retryError })
-      }
-      throw retryError
+      fs.copyFileSync(source, pending, fs.constants.COPYFILE_EXCL)
+      cleanPending = true
+    } catch (error) {
+      cleanPending = error?.code !== 'EEXIST'
+      throw error
     }
-    fs.chmodSync(target, stat.mode)
+    if (fs.statSync(pending).size !== file.size || sha256File(pending) !== file.sha256) {
+      throw new Error(`rollback staging hash drift for ${file.path}`)
+    }
+    pendingInstallFile(realRoot, pendingRel)
+    assertSafePackageTarget(realRoot, file.path)
+    const stat = fs.statSync(target, { throwIfNoEntry: false })
+    if (stat?.isFile()) fs.chmodSync(pending, stat.mode)
+    try {
+      fs.renameSync(pending, target)
+    } catch (error) {
+      if (!LOCKED_CODES.has(error?.code) || !stat?.isFile()) throw error
+      try { fs.chmodSync(target, stat.mode | 0o200) } catch { throw error }
+      try {
+        fs.renameSync(pending, target)
+      } catch (retryError) {
+        try { fs.chmodSync(target, stat.mode) } catch (modeError) {
+          throw new Error(`${retryError?.message ?? retryError}; restoring file permissions failed (${modeError?.message ?? modeError})`, { cause: retryError })
+        }
+        throw retryError
+      }
+    }
+  } finally {
+    if (cleanPending) {
+      try {
+        const partial = pendingInstallFile(realRoot, pendingRel)
+        if (partial !== null) fs.rmSync(partial.path, { force: true })
+      } catch { /* Preserve the original failure. */ }
+    }
   }
 }
 
@@ -376,13 +712,15 @@ async function renameWithRetry(from, to, beforeRename) {
     beforeRename?.()
     try {
       fs.renameSync(from, to)
-      return
+      break
     } catch (error) {
       if (attempt >= 4 || (!LOCKED_CODES.has(error?.code) && error?.code !== 'ENOENT')) throw error
       await new Promise(resolve => setTimeout(resolve, delay))
       delay *= 4
     }
   }
+  // Never retry a completed rename on a directory sync error.
+  syncParent(to)
 }
 
 /**
@@ -415,15 +753,16 @@ function removePending(root, rel, suffix = '.ofm-new') {
 function stageReplacement(root, rel, source, expected, suffix = '.ofm-new') {
   const pending = path.join(root, rel + suffix)
   assertSafePackageTarget(root, rel)
-  fs.mkdirSync(path.dirname(pending), { recursive: true })
+  makeDirectory(path.dirname(pending))
   removePending(root, rel, suffix)
   try {
     if (Buffer.isBuffer(source)) fs.writeFileSync(pending, source, { flag: 'wx', mode: 0o600 })
     else fs.copyFileSync(source, pending, fs.constants.COPYFILE_EXCL)
     if (!pendingInstallFile(root, rel + suffix) || (expected && sha256File(pending) !== expected)) {
-      throw new Error('pending file hash drift for ' + rel)
+      throw new Error('staged write hash drift for ' + rel)
     }
     assertSafePackageTarget(root, rel)
+    syncCreatedFile(pending)
     return pending
   } catch (error) {
     if (error?.code !== 'EEXIST') {
@@ -445,8 +784,11 @@ async function replaceFile(root, rel, source, expected) {
     if (pending) {
       try { removePending(root, rel) } catch { /* Preserve the original error. */ }
     }
-    if (!LOCKED_CODES.has(error?.code)) throw error
-    throw new Error(`cannot replace ${rel} (${error.code}): the file or its directory may be in use or access may be denied; close any process using it or check permissions, then retry`, { cause: error })
+    if (String(error?.code ?? '').startsWith('UPDATE_')) throw error
+    const locked = LOCKED_CODES.has(error?.code)
+    throw updateFailure(locked ? 'UPDATE_FILE_LOCKED' : 'UPDATE_WRITE_FAILED',
+      `cannot replace ${rel} (${error?.code ?? 'writeFailed'}): ${locked ? 'the file or its directory may be in use or access may be denied' : error?.message ?? error}`,
+      error, { path: rel, writeFailed: true })
   }
 }
 
@@ -460,7 +802,8 @@ async function installStagedFiles(stageDir, pkgDir, files, onStart, recovery) {
       pendingInstallFile(realPkgRoot, `${rel}.ofm-new`)
     }
   }
-  const obsolete = obsoletePackageFiles(realPkgRoot, new Set(files))
+  const kept = new Set(files)
+  const obsolete = [...obsoletePackageFiles(realPkgRoot, kept), ...listLegacyPayloadFiles(realPkgRoot).filter(rel => !kept.has(rel))]
   // The caller records the transaction only after the read-only preflight.
   onStart?.()
   realPkgRoot ??= createPackageRoot(pkgDir)
@@ -480,18 +823,24 @@ async function installStagedFiles(stageDir, pkgDir, files, onStart, recovery) {
     try {
       fs.rmSync(target, { force: true })
     } catch (error) {
-      if (!LOCKED_CODES.has(error?.code)) throw error
+      if (!LOCKED_CODES.has(error?.code)) {
+        throw updateFailure('UPDATE_WRITE_FAILED', `cannot remove obsolete file ${rel} (${error?.message ?? error})`,
+          error, { path: rel, writeFailed: true })
+      }
       retained.push({ path: rel, code: error.code })
+      continue
     }
+    syncParent(target)
   }
   if (recovery) {
-    // index.js is the commit point. A kill on either side leaves a bootable
-    // recovery entry or the entire new graph, never the new entry alone.
-    const files = [...recovery.hashes].filter(([rel]) => rel !== 'index.js')
-      .map(([path, sha256]) => ({ path, sha256 }))
-    verifyInstalled(realPkgRoot, { files })
-    await replaceFile(realPkgRoot, 'index.js', path.join(realStageRoot, 'index.js'), recovery.hashes.get('index.js'))
-    recovery.committed = true
+    // Keep the old, self-contained entry in charge until startup succeeds.
+    // A sibling preserves relative imports and import.meta.url's parent.
+    const candidate = path.join(realPkgRoot, recovery.record.candidate)
+    const staged = stageReplacement(realPkgRoot, 'index.js', path.join(realStageRoot, 'index.js'), recovery.hashes.get('index.js'))
+    await renameWithRetry(staged, candidate, () => {
+      if (pendingInstallFile(realPkgRoot, recovery.record.candidate)) throw new Error('unexpected startup file')
+    })
+    recovery.candidateUrl = pathToFileURL(candidate).href
   }
   return { retained }
 }
@@ -506,28 +855,106 @@ function verifyInstalled(pkgDir, manifest) {
   }
 }
 
-// This runs only when loading a package interrupted mid-swap. Static ESM
-// imports are linked before any top-level code runs, so this entry must have
-// no dependencies on the partly replaced tree, including updater.js itself.
+function verifyTrial(root, record, manifest, rel) {
+  // Pin the entire already signature-verified manifest in the old entry.
+  // Never let the journal authorize different bytes or choose a code path.
+  if (!manifest || sha256(JSON.stringify(manifest)) !== record.manifestHash) {
+    throw new Error('pending manifest changed during upgrade')
+  }
+  verifyInstalled(root, { files: manifest.files.map(file =>
+    file.path === 'index.js' ? { ...file, path: rel } : file) })
+}
+
+// This single rename is also the durable startup acknowledgement. Reconciliation
+// may finalize the journal only after verifying the signed graph (including
+// index.js). If we die before rename, the original entry restores the backup.
+function confirmStartup(root, record, manifest, rel) {
+  verifyTrial(root, record, manifest, rel)
+  assertSafePackageTarget(root, 'index.js')
+  const source = path.join(root, rel)
+  syncCreatedFile(source)
+  fs.renameSync(source, path.join(root, 'index.js'))
+  // Once published, rolling back here would rewrite a live graph with no
+  // recovery entry. Leave the signed bytes and journal for reconciliation.
+  try { syncParent(source) }
+  catch (error) { throw Object.assign(error, { startupPublished: true }) }
+}
+
+async function startCold(root, backup, record, manifest, release) {
+  const candidate = path.join(root, record.candidate)
+  const trial = path.join(root, record.trial)
+  const fail = error => {
+    try {
+      restoreBackup(backup, root, record)
+    } finally { release() }
+    // Never re-register an old plugin against a partly evaluated new ESM
+    // cache. The disk is restored now. A fresh host can load it normally.
+    throw new Error('upgrade startup failed, previous files restored. Restart the host: ' + error.message, { cause: error })
+  }
+  let plugin
+  try {
+    if (pendingInstallFile(root, record.trial)) throw new Error('unexpected startup file')
+    // Consume the one-shot attempt *before* linking the new module. SIGKILL
+    // during import/apply leaves no candidate, so the next boot restores.
+    fs.renameSync(candidate, trial)
+    syncParent(trial)
+    verifyTrial(root, record, manifest, record.trial)
+    plugin = await import(pathToFileURL(trial).href)
+    if (plugin.version !== manifest.version || typeof plugin.apply !== 'function') {
+      throw new Error('activation version mismatch or missing apply()')
+    }
+  } catch (error) { return fail(error) }
+  let started = false
+  let attempting = false
+  function success(result) {
+    try { confirmStartup(root, record, manifest, record.trial) }
+    catch (error) {
+      if (!error.startupPublished) return fail(error)
+      release()
+      throw error
+    }
+    started = true
+    release()
+    return result
+  }
+  return { ...plugin, apply(...args) {
+    if (started) return plugin.apply(...args)
+    if (attempting) throw new Error('plugin startup not confirmed')
+    attempting = true
+    let result
+    try { result = plugin.apply(...args) }
+    catch (error) { return fail(error) }
+    return result && typeof result.then === 'function' ? Promise.resolve(result).then(success, fail) : success(result)
+  } }
+}
+
+// Static ESM imports are linked before any top-level code runs. The entry
+// must not depend on the partly replaced tree, including updater.js itself.
 async function recoverBeforeImport(record) {
   const entry = fileURLToPath(import.meta.url)
   const root = fs.realpathSync(path.dirname(entry))
   if (sha256(root) !== record.rootHash) throw new Error('interrupted upgrade belongs to another installation')
   // A file watcher (or a second host) may observe the temporary entry during
   // a live install. Never roll back underneath its writer.
-  if (process.pid === record.pid) {
-    if (globalThis[Symbol.for('our-free-model.upgrade-locks')]?.size) throw new Error('upgrade in progress')
-  } else {
-    let active = true
-    try { process.kill(record.pid, 0) }
-    catch (error) {
-      if (error?.code !== 'ESRCH') throw error
-      active = false
-    }
-    if (active) throw new Error('upgrade in progress')
-  }
   const backup = path.resolve(root, record.backup)
-  restoreBackup(backup, root, record)
+  const release = acquireUpgradeGuard(root, path.dirname(backup))
+  try {
+    // The module may have been read before another process finished.
+    if (!fs.readFileSync(entry, 'utf8').startsWith('// OFM recovery ' + record.id + '\n')) throw new Error('upgrade entry changed, reload the plugin')
+    let state
+    try { state = JSON.parse(fs.readFileSync(path.join(path.dirname(backup), 'upgrade-state.json'), 'utf8')) }
+    catch { /* an unreadable journal can never authorize a trial */ }
+    if (state?.phase === 'awaiting-start' && state.transactionId === record.id &&
+        pendingInstallFile(root, record.candidate)) {
+      // Transfer ownership to the one-shot wrapper until apply settles.
+      return startCold(root, backup, record, state.pendingManifest, release)
+    }
+    if (state?.phase !== 'awaiting-start' && record.pid !== process.pid && !ownerExited(record.pid)) {
+      throw new Error('upgrade in progress')
+    }
+    restoreBackup(backup, root, record)
+  } catch (error) { release(); throw error }
+  release()
   // Node has already cached the temporary index under its normal URL.
   const url = pathToFileURL(path.join(root, 'index.js'))
   url.searchParams.set('ofm-restored', record.receiptHash)
@@ -537,9 +964,10 @@ async function recoverBeforeImport(record) {
 // END OFM RECOVERY RUNTIME
 export {
   listPackageFiles, backupPackage, restoreBackup, installStaged, verifyInstalled,
-  prepareRecovery, rollbackInstall,
-  ENGINE_BINARY, SHA_RE, sha256File, existingPackageRoot,
-  verifySnapshot, backupSnapshot, installStagedFiles,
+  makeDirectory, syncCreatedFile, syncParent, acquireUpgradeGuard, prepareRecovery, rollbackInstall, verifyTrial, confirmStartup,
+  ENGINE_BINARY, SHA_RE, sha256, sha256File, existingPackageRoot,
+  verifySnapshot, backupSnapshot, installStagedFiles, packagePathParts, assertSafePackageTarget,
+  listLegacyPayloadFiles, isSourceCheckout,
 }
 
 // Capture this generation's self-contained code before an upgrade can replace
@@ -563,23 +991,22 @@ function prepareRecovery(root, backupDir, manifest) {
   const snapshot = backupSnapshot(backup, receiptHash)
   verifySnapshot(root, snapshot)
   for (const file of snapshot.files) pendingInstallFile(root, file.path + '.ofm-old')
+  const id = crypto.randomUUID()
   const record = {
-    rootHash: sha256(root), backup: path.relative(root, backup), receiptHash,
+    id, candidate: '.ofm-candidate-' + id + '.mjs', trial: '.ofm-trial-' + id + '.mjs',
+    manifestHash: sha256(JSON.stringify(manifest)), rootHash: sha256(root), backup: path.relative(root, backup), receiptHash,
     targets: [...hashes.keys()], pid: process.pid,
   }
-  const entry = Buffer.from(recoveryRuntime + `
+  const entry = Buffer.from('// OFM recovery ' + record.id + '\n' + recoveryRuntime + `
 export const { name, version, inject, apply, ANNOUNCEMENT_VERSION, loadChannelPack,
   createApiRoutes, createPushHub, fromOpenAiMessages, buildStats } =
   await recoverBeforeImport(${JSON.stringify(record)})
 `)
-  return { entry, hash: sha256(entry), record, hashes, armed: false, committed: false }
+  return { entry, hash: sha256(entry), record, hashes, armed: false }
 }
 
 async function rollbackInstall(root, backupDir, recovery) {
-  if (recovery.committed) {
-    // A reload can fail after publication. Re-arm before undoing that version.
-    await replaceFile(root, 'index.js', recovery.entry, recovery.hash)
-  } else if (!recovery.armed) {
+  if (!recovery.armed) {
     // A locked entry prevented even the first swap. There is nothing to undo.
     verifySnapshot(root, backupSnapshot(fs.realpathSync(backupDir), recovery.record.receiptHash))
     return

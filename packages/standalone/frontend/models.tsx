@@ -1,14 +1,17 @@
 import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { defaultRangeExtractor, useVirtualizer, type Range } from '@tanstack/react-virtual'
-import { Boxes, Check, CircleAlert, CircleCheck, Copy, Eye, EyeOff, LoaderCircle, LockKeyhole, LogIn, Play, RefreshCw, Search, SlidersHorizontal, Square, Star, X } from 'lucide-react'
+import { Boxes, Check, CircleAlert, CircleCheck, Copy, Eye, EyeOff, LoaderCircle, LockKeyhole, LogIn, Play, RefreshCw, Search, SlidersHorizontal, Square, Star, X } from './system/icons'
 import { providers } from 'ofm-provider-list'
 import { Badge, Button, Input } from './components/ui'
 import { t, numLocale, providerText } from './i18n.mjs'
 import { formatNumber, formatCompact } from './format.mjs'
-import { describeProbe, filterModels, testModelIdFor } from './models-data.mjs'
+import { describeProbe, discoveryAccessStatus, filterModels, filterProviderDirectory, providerDirectoryState, testModelIdFor } from './models-data.mjs'
+import { useManagementResource } from './management'
+import { useEacStatus } from './use-eac-status'
 import { visibilityCopy } from './visibility-data.mjs'
-import type { Host, Model, ModelTestResult, ServiceSettings, Summary, VisibilityLane, VisibilityPolicy } from './types'
+import type { Host, LocalStudioPage, Model, ModelTestResult, ServiceSettings, Summary, VisibilityLane, VisibilityPolicy } from './types'
+import { isEacModels, displayModelName, githubRepoUrl, needsEacModelsAuth, EAC_STATUS_MAX_AGE_MS } from './eac-models'
 import './models.css'
 
 const availabilityNames: Record<string, string> = {
@@ -24,19 +27,6 @@ const channelName = (id: string) => {
   return provider ? providerText(provider, 'name') : id
 }
 const number = (value: number) => formatNumber(value, numLocale())
-const isNvidiaNim = (model: Model) => model.providerId === 'nvidia_nim' || model.id.startsWith('nvidia_nim/')
-const needsNvidiaNimAuth = (auth: Summary['eacAuth']) => auth?.authorized !== true || auth?.starred !== true
-const githubRepoUrl = (repo?: string) => {
-  if (!repo) return undefined
-  try {
-    const url = new URL(repo.includes('://') ? repo : `https://github.com/${repo}`)
-    if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com') return undefined
-    const [owner, name, ...extra] = url.pathname.split('/').filter(Boolean)
-    const normalizedName = name?.replace(/\.git$/i, '')
-    if (!owner || !normalizedName || extra.length || !/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(normalizedName)) return undefined
-    return `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(normalizedName)}`
-  } catch { return undefined }
-}
 const capacity = (value?: number) => value && Number.isFinite(value) && value > 0
   ? formatCompact(value, numLocale(), { maxUnit: 'K' }) : t('mdl.unknown')
 const VISIBILITY_LANES: VisibilityLane[] = ['free', 'kilo', 'eac', 'aggregate', 'subscription', 'combo', 'account', 'extension']
@@ -66,7 +56,100 @@ const rememberScroll = (key: string, offset: number) => {
   if (scrollPositions.size > 80) scrollPositions.delete(scrollPositions.keys().next().value!)
 }
 
-export function Models({ summary, host, active }: { summary: Summary; host: Host; active: boolean }) {
+type ProviderDirectoryModel = { id: string; name?: string; contextWindow?: number | null; vision?: boolean; reasoning?: boolean }
+type ProviderDirectoryRow = {
+  id: string; name: string; category: string; format: string; authKind: string; modelCount?: number
+  models?: (string | ProviderDirectoryModel)[]; modelCatalog?: ProviderDirectoryModel[]; credentialUrl?: string
+}
+type ProviderDirectoryConfiguration = { enabled?: boolean; hasKey?: boolean }
+type ProviderDirectoryPayload = { registry: ProviderDirectoryRow[]; configured: Record<string, ProviderDirectoryConfiguration> }
+function ProviderDirectory({ summary, host, active, activeModels, onOpenStudio, eac }: {
+  summary: Summary; host: Host; active: boolean; activeModels: Model[]; onOpenStudio(page: LocalStudioPage): void
+  eac: ReturnType<typeof useEacStatus>
+}) {
+  const { data, error, loading, reload } = useManagementResource<ProviderDirectoryPayload>('/providers', active)
+  const [query, setQuery] = useState('')
+  const { checking, refresh: checkEac } = eac
+  const auth = summary.eacAuth
+  const current = discoveryAccessStatus(auth)
+  const registry = data?.registry ?? []
+  const configured = data?.configured ?? {}
+  const rows: { provider: ProviderDirectoryRow; models: ProviderDirectoryModel[] }[] = filterProviderDirectory(registry, query)
+  const activeCount = useMemo(() => activeModels.reduce((counts, model) => {
+    if (model.channel !== 'aggregate' || !model.routable) return counts
+    const provider = model.providerId ?? model.id.split('/')[0]
+    counts[provider] = (counts[provider] ?? 0) + 1
+    return counts
+  }, {} as Record<string, number>), [activeModels])
+  if (!active) return null
+  const status = (eac.error as { status?: number } | undefined)?.status
+  const access = eac.error ? status === 404 ? 'noLane' : status && status < 500 ? 'unverified' : 'unreachable'
+    : discoveryAccessStatus(eac.status)
+  const outcome = checking ? 'checking' : !eac.manual ? '' : access === 'verified' ? current : access
+  const nimReady = current === 'verified' && !eac.error && (!eac.status || access === 'verified')
+  const nimStar = githubRepoUrl(summary.eacAuth?.repo ?? 'Ebony-Vinyl/dsh-our-free-model')
+  return <section className="provider-discovery" aria-labelledby="provider-discovery-title">
+    <div className="provider-discovery-heading">
+      <div><h2 id="provider-discovery-title">{t('mdl.discovery.title')}</h2></div>
+      <div className="provider-discovery-actions">
+        <Button variant="outline" onClick={() => onOpenStudio('overview')}>{t('mdl.discovery.studio')}</Button>
+        {!nimReady
+          ? <Button variant="outline" onClick={() => host.navigate('eac')}><LogIn size={14} />{t('mdl.discovery.openEac')}</Button> : null}
+        {nimStar && !nimReady
+          ? <a className="ui-button ui-button-ghost" href={nimStar} target="_blank" rel="noopener noreferrer"><Star size={14} />{t('mdl.discovery.star')}</a> : null}
+        <Button variant="ghost" disabled={checking} aria-busy={checking} onClick={() => void checkEac()}><RefreshCw size={14} className={checking ? 'spinning' : ''} />{checking ? t('mdl.discovery.checking') : t('mdl.discovery.checkEac')}</Button>
+        <Button variant="outline" onClick={() => host.navigate('providers')}>{t('mdl.discovery.openProviders')}</Button>
+      </div>
+    </div>
+    {outcome && <p className="provider-discovery-status" role="status" data-status={outcome}>{t(`mdl.discovery.${outcome}`)}</p>}
+    <p className="provider-discovery-note">{t('mdl.discovery.catalogNote')}</p>
+    <div className="provider-discovery-toolbar">
+      <Input type="search" aria-label={t('mdl.discovery.search')} placeholder={t('mdl.discovery.search')} value={query} onChange={event => setQuery(event.target.value)} />
+      <span role="status">{t('mdl.discovery.count').replace('{shown}', String(rows.length)).replace('{total}', String(registry.length))}</span>
+    </div>
+    {error && !data ? <div className="provider-discovery-error" role="status"><span>{error}</span><Button variant="ghost" disabled={loading} onClick={() => void reload()}>{t('action.retry')}</Button></div> : null}
+    {loading && !data ? <p className="provider-discovery-empty" role="status">{t('ui.loading')}</p> : null}
+    {!loading && data && rows.length === 0 ? <p className="provider-discovery-empty">{t('mdl.discovery.empty')}</p> : null}
+    <div className="provider-discovery-grid">
+      {rows.map(({ provider, models }) => {
+        const state = providerDirectoryState(provider, configured[provider.id], summary.settings.enabled ? activeCount[provider.id] ?? 0 : 0, nimReady ? auth : undefined)
+        const starLocked = state === 'star-required'
+        const stateLabel = state === 'available' ? t('mdl.discovery.available')
+          : state === 'star-required' ? t('mdl.discovery.starRequired')
+            : state === 'disabled' ? t('mdl.discovery.disabled')
+              : state === 'configured' ? t('mdl.discovery.configured') : t('mdl.discovery.setup')
+        return <article className="provider-discovery-card" key={provider.id} data-provider-id={provider.id}>
+          <div className="provider-discovery-card-head"><div><strong>{provider.name}</strong><code>{provider.id}</code></div>
+            <Badge tone={state === 'available' ? 'success' : starLocked ? 'warning' : 'neutral'} dot>{stateLabel}</Badge></div>
+          <div className="provider-discovery-meta"><span>{provider.format}</span><span>{provider.authKind}</span></div>
+          {models.length > 0 && <details className="provider-discovery-models"><summary>{t.format('mdl.discovery.browse', { n: models.length })}</summary>
+            <ul>{models.map(model => <li key={model.id}><span>{model.name ?? model.id}</span><code>{model.id}</code><span className="provider-discovery-facts">
+              {model.vision && <Badge>{t('mdl.badgeVision')}</Badge>}{model.reasoning && <Badge tone="blue">{t('mdl.badgeThinking')}</Badge>}
+              {!!model.contextWindow && <Badge>{t('mdl.context')} {capacity(model.contextWindow)}</Badge>}
+            </span></li>)}</ul></details>}
+          {starLocked ? <p className="provider-discovery-help">{t('mdl.discovery.nimHelp')}</p> : state === 'unconfigured' ? <p className="provider-discovery-help">{t('mdl.discovery.setupHelp')}</p> : null}
+          <div className="provider-discovery-card-actions">
+            {starLocked && <Button variant="outline" size="sm" onClick={() => host.navigate('eac')}><LogIn size={13} />{t('mdl.discovery.openEac')}</Button>}
+            <Button variant="outline" size="sm" onClick={() => host.navigate('providers')}>{t('mdl.discovery.openProviders')}</Button>
+          </div>
+        </article>
+      })}
+    </div>
+  </section>
+}
+
+export function Models({ summary: snapshot, host, active, onOpenStudio }: { summary: Summary; host: Host; active: boolean; onOpenStudio(page: LocalStudioPage): void }) {
+  const [, tick] = useState(0)
+  const locked = needsEacModelsAuth(snapshot.eacAuth)
+  const checkedAt = snapshot.eacAuth?.checkedAt
+  useEffect(() => {
+    if (locked || checkedAt === undefined) return
+    const timer = window.setTimeout(() => tick(n => n + 1),
+      Math.max(1, checkedAt + EAC_STATUS_MAX_AGE_MS + 1 - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [checkedAt, locked])
+  const summary = useMemo(() => ({ ...snapshot, eacPreview: [],
+    catalog: snapshot.catalog.filter(row => !isEacModels(row) && (!locked || row.channel !== 'eac')) }), [snapshot, locked])
   const visibility = visibilityCopy(document.documentElement.lang)
   const [filters, setFilters] = useState(() => ({ ...readFilters(), search: '' }))
   const [search, setSearch] = useState(() => readFilters().search)
@@ -89,22 +172,8 @@ export function Models({ summary, host, active }: { summary: Summary; host: Host
   const pending = useRef<AbortController | undefined>(undefined)
   const activeRef = useRef(active)
   activeRef.current = active
-  const hasEac = summary.eacAuth?.available === true && summary.catalog.some(model => model.channel === 'eac' || isNvidiaNim(model))
-  useEffect(() => {
-    if (!active || !hasEac) return
-    const controller = new AbortController()
-    let checking = false
-    const checkEac = () => {
-      if (document.hidden || checking || controller.signal.aborted) return
-      checking = true
-      void host.request('/eac/status', undefined, 20_000, controller.signal)
-        .then(() => { if (!controller.signal.aborted) return host.refresh() })
-        .catch(() => {}).finally(() => { checking = false })
-    }
-    checkEac()
-    const timer = window.setInterval(checkEac, 60_000)
-    return () => { controller.abort(); window.clearInterval(timer) }
-  }, [active, hasEac, host])
+  const hasEac = summary.eacAuth?.available === true
+  const eac = useEacStatus(host, { active, poll: hasEac, refreshSummary: true })
   const catalog = useMemo(() => {
     if (!visibilityDraft) return summary.catalog
     return summary.catalog.map(model => {
@@ -231,7 +300,7 @@ export function Models({ summary, host, active }: { summary: Summary; host: Host
       const model = models[index]
       const hidden = model.hiddenByUser || model.hiddenByGroup || model.hiddenByLane || model.hiddenByAllowlist
       if (summary.settings.enabled && (model.routable || hidden) && !operation
-        && !(isNvidiaNim(model) && needsNvidiaNimAuth(summary.eacAuth))) void run('test', model)
+        && !(isEacModels(model) && needsEacModelsAuth(summary.eacAuth))) void run('test', model)
       return
     }
     const pageSize = Math.max(1, Math.floor((scrollRef.current?.clientHeight ?? rowHeight) / rowHeight))
@@ -254,7 +323,7 @@ export function Models({ summary, host, active }: { summary: Summary; host: Host
 
   const run = async (kind: Operation, model?: Model) => {
     if (pending.current || !activeRef.current) return
-    if (kind === 'test' && model && isNvidiaNim(model) && needsNvidiaNimAuth(summary.eacAuth)) return
+    if (kind === 'test' && model && isEacModels(model) && needsEacModelsAuth(summary.eacAuth)) return
     const controller = new AbortController()
     pending.current = controller
     setOperation(kind); setError(''); setMessage('')
@@ -453,6 +522,7 @@ export function Models({ summary, host, active }: { summary: Summary; host: Host
       <span>{t.format('mdl.syncedAt', { at: summary.catalogSyncedAt ? new Date(summary.catalogSyncedAt).toLocaleString(numLocale(), { hour12: false }) : t('mdl.neverSynced') })}</span>
       <span>{t('mdl.probeNote')}</span>
     </div>
+    <ProviderDirectory summary={summary} host={host} active={active} activeModels={catalog} onOpenStudio={onOpenStudio} eac={eac} />
     {error && <div className="channel-error" role="alert"><CircleAlert size={16} /><span>{error}</span>
       <Button variant="ghost" aria-label={t('mdl.closeError')} title={t('mdl.closeError')} onClick={() => setError('')}><X size={15} /></Button></div>}
     {message && <p className="model-feedback" role="status"><Check size={15} />{message}</p>}
@@ -537,8 +607,8 @@ export function Models({ summary, host, active }: { summary: Summary; host: Host
             const model = models[item.index]
             const rowId = testModelIdFor(model)
             const testing = operation === 'test' && test !== undefined && testModelIdFor(test.model) === rowId
-            const nvidiaNimLocked = isNvidiaNim(model) && needsNvidiaNimAuth(summary.eacAuth)
-            const nvidiaNimStarUrl = nvidiaNimLocked ? githubRepoUrl(summary.eacAuth?.repo ?? 'Ebony-Vinyl/dsh-our-free-model') : undefined
+            const eacModelsLocked = isEacModels(model) && needsEacModelsAuth(summary.eacAuth)
+            const eacModelsStarUrl = eacModelsLocked ? githubRepoUrl(summary.eacAuth?.repo) : undefined
             const eacRegionUnavailable = model.channel === 'eac' && summary.eacAuth?.regionUnavailable === true
             const state = eacRegionUnavailable ? 'region-blocked'
               : model.availabilitySource === 'listing' ? 'listed' : model.availability ?? 'unknown'
@@ -562,24 +632,29 @@ export function Models({ summary, host, active }: { summary: Summary; host: Host
               onFocusCapture={() => setFocusedId(rowId)} onBlurCapture={event => {
                 if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(undefined)
               }}>
-              <div role="cell" className="model-identity"><strong>{model.name}</strong><code>{model.id}</code>
+              <div role="cell" className="model-identity"><strong>{displayModelName(model.name)}</strong><code>{displayModelName(model.id, model.channel === 'eac')}</code>
                 {rowErrors[rowId] && <small className="model-row-error" role="alert" title={rowErrors[rowId]}>{rowErrors[rowId]}</small>}</div>
               <div role="cell" className="model-source"><span>{channelName(model.channel)}</span><div className="model-capabilities">
+                 {model.pinned && <Badge tone="blue">{t('mdl.recommended')}</Badge>}
+                {model.isNew && <Badge>{t('mdl.new')}</Badge>}
+                {model.hot && <Badge tone="warning">{t('mdl.hot')}</Badge>}
+                {model.fast && <Badge tone="success">{t('mdl.fast')}</Badge>}
                 <Badge>{model.vision ? t('mdl.badgeVision') : t('mdl.badgeText')}</Badge>{model.reasoning && <Badge tone="blue">{t('mdl.badgeThinking')}</Badge>}</div></div>
-              <div role="cell" className="model-limits"><span title={model.contextWindow ? `${model.contextWindow} Token` : undefined}>{capacity(model.contextWindow)} <small>{t('mdl.context')}</small></span>
-                <span title={model.maxOutput ? `${model.maxOutput} Token` : undefined}>{capacity(model.maxOutput)} <small>{t('mdl.output')}</small></span></div>
+              <div role="cell" className="model-limits"><span title={model.contextWindow ? `${model.contextWindow} Token` : undefined}>{capacity(model.contextWindow)}{model.maxContextWindow && model.contextWindow !== model.maxContextWindow ? ' / ' + capacity(model.maxContextWindow) : ''} <small>{t('mdl.context')}</small></span>
+                <span title={model.maxOutput ? `${model.maxOutput} Token` : undefined}>{capacity(model.maxOutput)} <small>{t('mdl.output')}</small></span>
+                {!!model.efforts?.length && <small>{model.efforts.map(id => id === model.effortDefault ? id + ' ✓' : id).join(' · ')}</small>}</div>
               <div role="cell" className="model-state">
-                {nvidiaNimLocked && <div className="model-nim-lock" role="note">
-                  <Badge tone="warning"><LockKeyhole size={12} aria-hidden="true" />{t('mdl.nimLocked')}</Badge>
-                  <small className="model-nim-gate-copy">{t('mdl.nimGateExplain')}</small>
+                {eacModelsLocked && <div className="model-eac-lock" role="note">
+                  <Badge tone="warning"><LockKeyhole size={12} aria-hidden="true" />{t('mdl.eacCatalogLocked')}</Badge>
+                  <small className="model-eac-gate-copy">{t('mdl.eacCatalogGateExplain')}</small>
                 </div>}
-                {!nvidiaNimLocked && <Badge tone={state === 'available' ? 'success' : failed || ['unavailable', 'throttled', 'region-blocked'].includes(state) ? 'warning' : 'neutral'}
+                {!eacModelsLocked && <Badge tone={state === 'available' ? 'success' : failed || ['unavailable', 'throttled', 'region-blocked'].includes(state) ? 'warning' : 'neutral'}
                   style={eacRegionUnavailable ? { whiteSpace: 'normal' } : undefined}>{availabilityName}</Badge>}
-                {!nvidiaNimLocked && manual && state !== 'available' && model.detail && <small title={model.detail}
+                {!eacModelsLocked && manual && state !== 'available' && model.detail && <small title={model.detail}
                   style={{ maxWidth: '100%', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model.detail}</small>}
                 {!model.routable && <small>{visibilityReason || t('mdl.accessHidden')}</small>}
-                {!nvidiaNimLocked && model.ttftMs != null && <small>{t.format('mdl.ttft', { ms: number(model.ttftMs) })}</small>}</div>
-              <div role="cell" className={`model-row-actions${nvidiaNimLocked ? ' model-row-actions-locked' : ''}`}>
+                {!eacModelsLocked && model.ttftMs != null && <small>{t.format('mdl.ttft', { ms: number(model.ttftMs) })}</small>}</div>
+              <div role="cell" className={`model-row-actions${eacModelsLocked ? ' model-row-actions-locked' : ''}`}>
                 {model.visibilityLane !== undefined && <Button variant="ghost"
                   disabled={visibilitySaving || (knownPolicy.mode === 'blocklist' && (model.hiddenByGroup === true || model.hiddenByLane === true))}
                   title={visibilityReason || (knownPolicy.mode === 'allowlist' ? visibility.allowlist : visibility.blocklist)}
@@ -593,18 +668,18 @@ export function Models({ summary, host, active }: { summary: Summary; host: Host
                   {(knownPolicy.mode === 'allowlist' ? model.hiddenByAllowlist : model.hiddenByUser)
                     ? <Eye size={16} /> : <EyeOff size={16} />}
                 </Button>}
-                <Button variant="ghost" title={t.format('mdl.copyIdTitle', { id: model.id })} aria-label={t.format('mdl.copyIdAria', { id: model.id })} onClick={() => copyModelId(model)}
+                <Button variant="ghost" title={t.format('mdl.copyIdTitle', { id: displayModelName(model.id, model.channel === 'eac') })} aria-label={t.format('mdl.copyIdAria', { id: displayModelName(model.id, model.channel === 'eac') })} onClick={() => copyModelId(model)}
                   className={copied === rowId ? 'md-copy-done' : ''}>
                   {copied === rowId ? <Check size={16} /> : <Copy size={16} />}
                 </Button>
-                {nvidiaNimLocked && nvidiaNimStarUrl && <a className="ui-button ui-button-ghost model-nim-gate-link" href={nvidiaNimStarUrl} target="_blank"
-                  rel="noopener noreferrer" aria-label={t('mdl.nimStarAria')} title={t('mdl.nimStarAria')}>
-                  <Star size={13} aria-hidden="true" />{t('mdl.nimStarLink')}
+                {eacModelsLocked && eacModelsStarUrl && <a className="ui-button ui-button-ghost model-eac-gate-link" href={eacModelsStarUrl} target="_blank"
+                  rel="noopener noreferrer" aria-label={t('mdl.eacCatalogStarAria')} title={t('mdl.eacCatalogStarAria')}>
+                  <Star size={13} aria-hidden="true" />{t('mdl.eacCatalogStarLink')}
                 </a>}
-                {nvidiaNimLocked && <Button variant="ghost" size="sm" className="model-nim-gate-link" aria-label={t('mdl.nimEacLoginAria')} title={t('mdl.nimEacLoginAria')}
-                  onClick={() => host.navigate('eac')}><LogIn size={13} aria-hidden="true" />{t('mdl.nimEacLogin')}</Button>}
-                <Button variant="outline" disabled={nvidiaNimLocked || !!disabledReason} title={nvidiaNimLocked ? t('mdl.nimGateExplain') : disabledReason || t.format('mdl.testModelTitle', { name: model.name })}
-                  aria-label={t.format('mdl.testModelAria', { id: model.id })} onClick={() => { void run('test', model) }}
+                {eacModelsLocked && <Button variant="ghost" size="sm" className="model-eac-gate-link" aria-label={t('mdl.eacModelLoginAria')} title={t('mdl.eacModelLoginAria')}
+                  onClick={() => host.navigate('eac')}><LogIn size={13} aria-hidden="true" />{t('mdl.eacModelLogin')}</Button>}
+                <Button variant="outline" disabled={eacModelsLocked || !!disabledReason} title={eacModelsLocked ? t('mdl.eacCatalogGateExplain') : disabledReason || t.format('mdl.testModelTitle', { name: model.name })}
+                  aria-label={t.format('mdl.testModelAria', { id: displayModelName(model.id, model.channel === 'eac') })} onClick={() => { void run('test', model) }}
                   className={testing ? 'md-testing' : ''}>
                   {testing ? <LoaderCircle size={14} className="spinning" /> : <Play size={14} />}{t('mdl.testButton')}
                 </Button>

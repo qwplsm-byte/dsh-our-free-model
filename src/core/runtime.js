@@ -1,14 +1,16 @@
+import { migrateEacSettings, pausedEntry, pausedRouteIds } from '../eac-compat.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { FreeModelAdapter, ROUTE_MAIN, ROUTE_REGION, accountChannelCatalog } from '../adapter.js'
 import { buildCatalog, buildEacCatalog, buildKiloCatalog, catalogFamilyKeys, freeListingRows, isEacEntry, isKiloEntry, parseListing, reviveKiloCatalog } from '../catalog.js'
-import { buildAggregateCatalog, isAggregateEntry } from '../aggregate.js'
-import { buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from '../combos.js'
+import { discoverModels, currentMetadata, buildAggregateCatalog, isAggregateEntry } from '../aggregate.js'
+import { routingHealth } from '../health-stats.js'
+import { autoComboDraft, buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from '../combos.js'
 import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, buildModelVisibility, migrateStats, pruneDays, recordTurn, recordUsage, isModelHidden } from '../store.js'
 import { STATE, detectEgress, probeCatalog } from '../probe.js'
 import { CODE, UpstreamError, getJson } from '../http.js'
 import { runModelTest, modelAvailability } from '../model-test.js'
-import { DEFAULT_LEVEL, defaultEffortFor, hasDeclaredEffortMenu } from '../effort.js'
+import { DEFAULT_LEVEL, defaultEffortFor, hasDeclaredEffortMenu, resolveLevel } from '../effort.js'
 import { fetchSealedListing } from '../eac.js'
 import { fetchKiloListing } from '../kilo.js'
 import { sessionForConversation } from '../upstream.js'
@@ -70,6 +72,7 @@ export function createRuntimeStores({ dataDir, logger = console }) {
   const settingsPath = path.join(dataDir, 'settings.json')
   if (fs.existsSync(settingsPath)) settingsInitial.combos = []
   const settings = new JsonStore(settingsPath, settingsInitial, {
+    migrate: migrateEacSettings,
     log: message => logger.warn?.(message),
   })
   const stats = open('stats.json', STATS_INITIAL, migrateStats)
@@ -97,7 +100,8 @@ export function createModelRuntime({
   sealedCredential = () => null,
   onSealedUnavailable = () => {},
   onTopology = () => {},
-  nvidiaAccess = null,
+  eacAccess = null,
+  readCatalogAccess,
   subscriptionRuntime,
   accountChannelRuntime,
   extensionRuntime = null,
@@ -119,6 +123,7 @@ export function createModelRuntime({
   let subscriptionEntries = []
   /** The virtual rows a combo contributes; rebuilt last, after every real lane. */
   let comboCatalog = []
+  let paused = new Set()
   /** The extension lane: rows served by installed, enabled channel extensions. */
   let extensionCatalog = []
   /** The directory-confirmed full ids that may share a hidden-model family. */
@@ -159,8 +164,11 @@ export function createModelRuntime({
       merged.push(entry)
     }
     const combos = normalizeCombos(settings.get().combos)
-    comboCatalog = buildComboCatalog(combos, merged)
-    pruneRotation(combos)
+    // Inspect the saved graph before resolving missing links. Never turn a
+    // mixed chain into a working route to only the remaining provider.
+    paused = pausedRouteIds(combos, merged)
+    comboCatalog = buildComboCatalog(combos, merged, paused)
+    pruneRotation(comboCatalog)
     for (const entry of comboCatalog) {
       candidates.push(entry)
       if (seen.has(entry.id)) continue
@@ -168,7 +176,7 @@ export function createModelRuntime({
       merged.push(entry)
     }
     familyKeysById = catalogFamilyKeys(candidates)
-    catalog = merged
+    catalog = merged.filter(row => !paused.has(row.id))
   }
   const mergeCatalogs = () => {
     aggregateCatalog = buildAggregateCatalog(settings.get().aggregate ?? {})
@@ -180,6 +188,8 @@ export function createModelRuntime({
   mergeCatalogs()
   const state = () => {
     const settingsSnapshot = settings.get()
+    const memberCatalog = catalog, usage = stats.get()
+    let health
     const visibility = buildModelVisibility(settingsSnapshot, familyKeysById)
     return {
       catalog,
@@ -189,8 +199,13 @@ export function createModelRuntime({
       attributionUserAgent,
       lane: laneRow(),
       routing: {
+        paused,
         quota: subscriptionRuntime?.routingQuota?.() ?? {},
-        usage: Object.fromEntries(catalog.map(row => [row.id, stats.get().models?.[row.id]?.calls ?? 0])),
+        // Resolve once, only if a strategy or an explicit preview needs it.
+        get health() {
+          return health ??= routingHealth(usage, memberCatalog, accountChannelRuntime?.state?.()?.accounts)
+        },
+        usage: Object.fromEntries(catalog.map(row => [row.id, usage.models?.[row.id]?.calls ?? 0])),
       },
     }
   }
@@ -289,7 +304,8 @@ export function createModelRuntime({
     accountChannelRuntime,
     sealedCredential,
     extensionRuntime,
-    nvidiaAccess,
+    eacAccess,
+    readCatalogAccess,
     recordUsage: record => {
       if (disposed) return
       recordUsage(stats, record)
@@ -370,6 +386,16 @@ export function createModelRuntime({
     if (disposed) return { catalog, sources }
     sources.kilo = { ok: await refreshKiloRoster(), count: kiloCatalog.length }
     if (disposed) return { catalog, sources }
+    const section = settings.get().aggregate
+    if (section?.enabled) await Promise.all(Object.entries(section.providers ?? {}).map(async ([id, value]) => {
+      if (id === 'eac_models' || !value?.enabled || value.managedLocal || (!value.modelMetadata && !value.discovered?.length)) return
+      const snapshot = await discoverModels(section, id, { signal: lifetime.signal, force })
+      const latest = settings.get().aggregate
+      if (disposed || !snapshot || snapshot === currentMetadata(id, value) || latest?.providers?.[id] !== value) return
+      const updated = { ...value, discovered: snapshot.rows.map(row => row.id), modelMetadata: snapshot }
+      settings.update({ aggregate: { ...latest, providers: { ...latest.providers, [id]: updated } } })
+      settings.flush?.()
+    }))
     if (typeof accountChannelRuntime?.refresh === 'function') {
       try { await accountChannelRuntime.refresh() }
       catch (error) { logger.warn?.(`our-free-model: account catalog refresh failed (${error?.message ?? error})`) }
@@ -577,7 +603,8 @@ export function createModelRuntime({
     // Account adapters validate the declared wire-level ids. Keep the
     // existing ladder default for entries without an account menu.
     const requested = effort === '' ? undefined : effort
-    const selectedEffort = entry.accountChannel === true && hasDeclaredEffortMenu(entry) && !entry.efforts.includes(requested)
+    const selectedEffort = entry.declaredMetadata ? resolveLevel(requested, entry)?.id
+      : entry.accountChannel === true && hasDeclaredEffortMenu(entry) && !entry.efforts.includes(requested)
       ? defaultEffortFor(entry)
       : requested === undefined ? DEFAULT_LEVEL : requested
     const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
@@ -597,7 +624,7 @@ export function createModelRuntime({
       }, entry, state()), { signal: linkedSignal })
       if (linkedSignal.aborted || disposed) throw new UpstreamError('Text test cancelled', CODE.aborted)
       if (generation !== egressGeneration) throw new UpstreamError('Network egress changed during the text test; please test again', CODE.aborted)
-      const persisted = persist({ state: STATE.available, source: 'manual', at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs })
+      const persisted = persist({ state: STATE.available, source: 'manual', at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs, sample: measured.sample })
       return { model: entry.id, effort: selectedEffort, ok: true, ...measured, persisted }
     } catch (error) {
       // Cancellation is a user action, not a fresh availability verdict. Other failures
@@ -609,8 +636,26 @@ export function createModelRuntime({
     }
   }
 
+  // Suggestions use only the normal, visible route. A static provider
+  // catalog alone is not evidence that a local account was enabled.
+  function suggestCombo() {
+    const current = state()
+    const visible = new Set(current.membership[ROUTE_MAIN] ?? [])
+    const enabled = new Set((accountChannelRuntime?.state?.()?.accounts ?? [])
+      .filter(a => a.enabled && !a.needsReauth).map(a => a.provider))
+    const available = availability.get()
+    const eligible = current.catalog.filter(row => {
+      if (!visible.has(row.id) || pausedEntry(row) || row.needsReauth) return false
+      if (row.accountChannel ? !enabled.has(row.accountProvider) : !row.subscriptionId) return false
+      const result = modelAvailability(row.id, available, true)
+      return result.availability === STATE.available || result.availabilitySource === 'listing'
+    }).map(row => row.id)
+    return autoComboDraft({ catalog: current.catalog, routing: { ...current.routing, eligible } },
+      normalizeCombos(current.settings.combos))
+  }
+
   return {
-    testModel, state, adapter, refreshCatalog, refreshSealedLane, refreshAvailability, watchEgress, fetchListing,
+    suggestCombo, testModel, state, adapter, refreshCatalog, refreshSealedLane, refreshAvailability, watchEgress, fetchListing,
     laneGate, clearLaneBreaker,
     complete: createForwardCompletion({
       adapter, signal: lifetime.signal,
@@ -668,7 +713,7 @@ export function computeMembership(catalog, availabilitySnapshot, settings, visib
   const main = []
   const region = []
   for (const entry of usable) {
-    if (entry.needsReauth === true) continue
+    if (entry.needsReauth === true || (isComboEntry(entry) && entry.available === false)) continue
     if (isModelHidden(entry, settings, visibilityIndex)) continue
     const verdict = verdictOf(entry)
     if (verdict !== STATE.regionBlocked) main.push(entry.id)

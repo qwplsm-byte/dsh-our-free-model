@@ -1,4 +1,5 @@
 // src/core/completion.js
+import { pausedSelection, eacUnavailable } from "./eac-compat.js";
 import { ROUTE_MAIN, ROUTE_REGION, assertC10Vision, c10ComboVisionFor, c10VisionFor, C10_CLOUD_VISION } from "./adapter.js";
 import { c10UpstreamFault, toOpenAiUsage } from "./forward.js";
 import { carryFailure } from "./http.js";
@@ -21,6 +22,15 @@ function publicModelRows(snapshot) {
       object: "model",
       created: Math.floor(Date.now() / 1e3),
       owned_by: "our-free-model",
+      ...entry.channel === "eac" ? {
+        ...entry.pinned ? { x_ofm_recommended: true } : {},
+        ...entry.popular ? { x_ofm_popular: true } : {},
+        ...entry.isNew || entry.hot || entry.fast ? { x_ofm_badge: entry.isNew ? "new" : entry.hot ? "hot" : "fast" } : {},
+        ...Number.isFinite(entry.sortWeight) ? { x_ofm_sort_weight: entry.sortWeight } : {}
+      } : {},
+      ...entry.maxOutput ? { max_output_tokens: entry.maxOutput } : {},
+      ...entry.maxContextWindow ? { max_context_window: entry.maxContextWindow } : {},
+      ...typeof entry.reasoning === "boolean" ? { reasoning: entry.reasoning } : {},
       ...entry.contextWindow === void 0 ? {} : { context_window: entry.contextWindow },
       ...efforts === void 0 ? {} : {
         x_ofm_efforts: efforts.map((effort) => effort.id),
@@ -29,7 +39,7 @@ function publicModelRows(snapshot) {
     };
   });
 }
-function openAiMediaRows(rows, snapshot, nvidia) {
+function openAiMediaRows(rows, snapshot, eacModels) {
   const entries = /* @__PURE__ */ new Map();
   for (const row of snapshot.catalog) {
     if (!entries.has(row.id) && !row.accountChannel && (!snapshot.routableRows || snapshot.routableRows.has(row))) entries.set(row.id, row);
@@ -48,13 +58,13 @@ function openAiMediaRows(rows, snapshot, nvidia) {
     result.push({ ...row, x_ofm_capabilities: capabilities });
   }
   if (snapshot.settings.enabled === false) return result;
-  const { speechModels, asrModels } = nvidia.describe();
+  const { speechModels, asrModels } = eacModels.describe();
   for (const [models, capability] of [[speechModels, "tts"], [asrModels, "asr"]]) {
     for (const model of models) {
       const entry = { id: model.id, channel: "aggregate" };
       if (model.status !== "configured" || seen.has(model.id) || isModelHidden(entry, snapshot.settings, snapshot.visibility)) continue;
       seen.add(model.id);
-      result.push({ id: model.id, object: "model", created: 0, owned_by: "nvidia_nim", x_ofm_capabilities: [capability] });
+      result.push({ id: model.id, object: "model", created: 0, owned_by: "eac_models", x_ofm_capabilities: [capability] });
     }
   }
   return result;
@@ -63,6 +73,7 @@ function createForwardCompletion({ adapter, state, signal }) {
   return async (request, onChunk) => {
     if (signal?.aborted) throw Object.assign(new Error("model runtime is stopped"), { statusCode: 503 });
     const snapshot = state();
+    if (pausedSelection(request.model, snapshot.settings?.combos)) throw eacUnavailable();
     const entry = snapshot.catalog.find((candidate) => candidate.id === request.model);
     if (entry === void 0 || !routableModelIds(snapshot).has(entry.id)) {
       throw Object.assign(new Error(`model "${request.model}" not found`), { statusCode: 404 });
@@ -228,17 +239,19 @@ function foldForwardOutcome(outcome, chunk) {
 }
 
 // src/core/runtime.js
+import { migrateEacSettings, pausedEntry, pausedRouteIds } from "./eac-compat.js";
 import fs from "node:fs";
 import path from "node:path";
 import { FreeModelAdapter, ROUTE_MAIN as ROUTE_MAIN2, ROUTE_REGION as ROUTE_REGION2, accountChannelCatalog } from "./adapter.js";
 import { buildCatalog, buildEacCatalog, buildKiloCatalog, catalogFamilyKeys, freeListingRows, isEacEntry, isKiloEntry, parseListing, reviveKiloCatalog } from "./catalog.js";
-import { buildAggregateCatalog, isAggregateEntry } from "./aggregate.js";
-import { buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from "./combos.js";
+import { discoverModels, currentMetadata, buildAggregateCatalog, isAggregateEntry } from "./aggregate.js";
+import { routingHealth } from "./health-stats.js";
+import { autoComboDraft, buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from "./combos.js";
 import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, buildModelVisibility, migrateStats, pruneDays, recordTurn, recordUsage, isModelHidden as isModelHidden2 } from "./store.js";
 import { STATE, detectEgress, probeCatalog } from "./probe.js";
 import { CODE, UpstreamError, getJson } from "./http.js";
 import { runModelTest, modelAvailability } from "./model-test.js";
-import { DEFAULT_LEVEL, defaultEffortFor as defaultEffortFor2, hasDeclaredEffortMenu } from "./effort.js";
+import { DEFAULT_LEVEL, defaultEffortFor as defaultEffortFor2, hasDeclaredEffortMenu, resolveLevel } from "./effort.js";
 import { fetchSealedListing } from "./eac.js";
 import { fetchKiloListing } from "./kilo.js";
 import { sessionForConversation } from "./upstream.js";
@@ -271,6 +284,7 @@ function createRuntimeStores({ dataDir, logger = console }) {
   const settingsPath = path.join(dataDir, "settings.json");
   if (fs.existsSync(settingsPath)) settingsInitial.combos = [];
   const settings = new JsonStore(settingsPath, settingsInitial, {
+    migrate: migrateEacSettings,
     log: (message) => logger.warn?.(message)
   });
   const stats = open("stats.json", STATS_INITIAL, migrateStats);
@@ -302,7 +316,8 @@ function createModelRuntime({
   },
   onTopology = () => {
   },
-  nvidiaAccess = null,
+  eacAccess = null,
+  readCatalogAccess,
   subscriptionRuntime,
   accountChannelRuntime,
   extensionRuntime = null
@@ -319,6 +334,7 @@ function createModelRuntime({
   let accountEntries = accountChannelCatalog(accountChannelRuntime);
   let subscriptionEntries = [];
   let comboCatalog = [];
+  let paused = /* @__PURE__ */ new Set();
   let extensionCatalog = [];
   let familyKeysById = /* @__PURE__ */ new Map();
   let freeCatalog = catalog;
@@ -341,8 +357,9 @@ function createModelRuntime({
       merged.push(entry);
     }
     const combos = normalizeCombos(settings.get().combos);
-    comboCatalog = buildComboCatalog(combos, merged);
-    pruneRotation(combos);
+    paused = pausedRouteIds(combos, merged);
+    comboCatalog = buildComboCatalog(combos, merged, paused);
+    pruneRotation(comboCatalog);
     for (const entry of comboCatalog) {
       candidates.push(entry);
       if (seen.has(entry.id)) continue;
@@ -350,7 +367,7 @@ function createModelRuntime({
       merged.push(entry);
     }
     familyKeysById = catalogFamilyKeys(candidates);
-    catalog = merged;
+    catalog = merged.filter((row) => !paused.has(row.id));
   };
   const mergeCatalogs = () => {
     aggregateCatalog = buildAggregateCatalog(settings.get().aggregate ?? {});
@@ -362,6 +379,8 @@ function createModelRuntime({
   mergeCatalogs();
   const state = () => {
     const settingsSnapshot = settings.get();
+    const memberCatalog = catalog, usage = stats.get();
+    let health;
     const visibility = buildModelVisibility(settingsSnapshot, familyKeysById);
     return {
       catalog,
@@ -371,8 +390,13 @@ function createModelRuntime({
       attributionUserAgent,
       lane: laneRow(),
       routing: {
+        paused,
         quota: subscriptionRuntime?.routingQuota?.() ?? {},
-        usage: Object.fromEntries(catalog.map((row) => [row.id, stats.get().models?.[row.id]?.calls ?? 0]))
+        // Resolve once, only if a strategy or an explicit preview needs it.
+        get health() {
+          return health ??= routingHealth(usage, memberCatalog, accountChannelRuntime?.state?.()?.accounts);
+        },
+        usage: Object.fromEntries(catalog.map((row) => [row.id, usage.models?.[row.id]?.calls ?? 0]))
       }
     };
   };
@@ -449,7 +473,8 @@ function createModelRuntime({
     accountChannelRuntime,
     sealedCredential,
     extensionRuntime,
-    nvidiaAccess,
+    eacAccess,
+    readCatalogAccess,
     recordUsage: (record) => {
       if (disposed) return;
       recordUsage(stats, record);
@@ -526,6 +551,16 @@ function createModelRuntime({
     if (disposed) return { catalog, sources };
     sources.kilo = { ok: await refreshKiloRoster(), count: kiloCatalog.length };
     if (disposed) return { catalog, sources };
+    const section = settings.get().aggregate;
+    if (section?.enabled) await Promise.all(Object.entries(section.providers ?? {}).map(async ([id, value]) => {
+      if (id === "eac_models" || !value?.enabled || value.managedLocal || !value.modelMetadata && !value.discovered?.length) return;
+      const snapshot = await discoverModels(section, id, { signal: lifetime.signal, force });
+      const latest = settings.get().aggregate;
+      if (disposed || !snapshot || snapshot === currentMetadata(id, value) || latest?.providers?.[id] !== value) return;
+      const updated = { ...value, discovered: snapshot.rows.map((row) => row.id), modelMetadata: snapshot };
+      settings.update({ aggregate: { ...latest, providers: { ...latest.providers, [id]: updated } } });
+      settings.flush?.();
+    }));
     if (typeof accountChannelRuntime?.refresh === "function") {
       try {
         await accountChannelRuntime.refresh();
@@ -694,7 +729,7 @@ function createModelRuntime({
     latestTests.set(key, token);
     const generation = egressGeneration;
     const requested = effort === "" ? void 0 : effort;
-    const selectedEffort = entry.accountChannel === true && hasDeclaredEffortMenu(entry) && !entry.efforts.includes(requested) ? defaultEffortFor2(entry) : requested === void 0 ? DEFAULT_LEVEL : requested;
+    const selectedEffort = entry.declaredMetadata ? resolveLevel(requested, entry)?.id : entry.accountChannel === true && hasDeclaredEffortMenu(entry) && !entry.efforts.includes(requested) ? defaultEffortFor2(entry) : requested === void 0 ? DEFAULT_LEVEL : requested;
     const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
     const persist = (row) => {
       if (disposed || linkedSignal.aborted || latestTests.get(key) !== token || generation !== egressGeneration) return false;
@@ -714,7 +749,7 @@ function createModelRuntime({
       }, entry, state()), { signal: linkedSignal });
       if (linkedSignal.aborted || disposed) throw new UpstreamError("Text test cancelled", CODE.aborted);
       if (generation !== egressGeneration) throw new UpstreamError("Network egress changed during the text test; please test again", CODE.aborted);
-      const persisted = persist({ state: STATE.available, source: "manual", at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs });
+      const persisted = persist({ state: STATE.available, source: "manual", at: Date.now(), ttftMs: measured.ttftMs, latencyMs: measured.totalMs, sample: measured.sample });
       return { model: entry.id, effort: selectedEffort, ok: true, ...measured, persisted };
     } catch (error) {
       if (error?.code !== CODE.aborted) persist({ state: STATE.unknown, source: "manual", at: Date.now(), detail: String(error?.message ?? error).slice(0, 200) });
@@ -723,7 +758,24 @@ function createModelRuntime({
       if (latestTests.get(key) === token) latestTests.delete(key);
     }
   }
+  function suggestCombo() {
+    const current = state();
+    const visible = new Set(current.membership[ROUTE_MAIN2] ?? []);
+    const enabled = new Set((accountChannelRuntime?.state?.()?.accounts ?? []).filter((a) => a.enabled && !a.needsReauth).map((a) => a.provider));
+    const available = availability.get();
+    const eligible = current.catalog.filter((row) => {
+      if (!visible.has(row.id) || pausedEntry(row) || row.needsReauth) return false;
+      if (row.accountChannel ? !enabled.has(row.accountProvider) : !row.subscriptionId) return false;
+      const result = modelAvailability(row.id, available, true);
+      return result.availability === STATE.available || result.availabilitySource === "listing";
+    }).map((row) => row.id);
+    return autoComboDraft(
+      { catalog: current.catalog, routing: { ...current.routing, eligible } },
+      normalizeCombos(current.settings.combos)
+    );
+  }
   return {
+    suggestCombo,
     testModel,
     state,
     adapter,
@@ -803,7 +855,7 @@ function computeMembership(catalog, availabilitySnapshot, settings, visibility) 
   const main = [];
   const region = [];
   for (const entry of usable) {
-    if (entry.needsReauth === true) continue;
+    if (entry.needsReauth === true || isComboEntry(entry) && entry.available === false) continue;
     if (isModelHidden2(entry, settings, visibilityIndex)) continue;
     const verdict = verdictOf(entry);
     if (verdict !== STATE.regionBlocked) main.push(entry.id);
