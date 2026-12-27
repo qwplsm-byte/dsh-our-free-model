@@ -386,7 +386,12 @@
     "src/plugin-platform/helpers/windows-job.cs",
     "src/plugin-platform/helpers/windows-job.ps1",
     "src/magpie/LICENSE.magpie",
-    "src/magpie/launcher-worker.mjs"
+    "src/magpie/launcher-worker.mjs",
+    "packages/standalone/channels/runtime.mjs",
+    "src/core/completion.js",
+    "src/core/runtime.js",
+    "src/core/stats.js",
+    "src/plugin-platform/usage-read-model.mjs"
   ],
   "keywords": [
     "ofm",
