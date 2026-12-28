@@ -3,7 +3,7 @@ import { memo, startTransition, Suspense, useCallback, useEffect, useMemo, useRe
 import type { FormEvent, ReactNode } from 'react'
 import { AlertCircle } from './system/icons'
 import { Sidebar, Topbar, pageIdsFor, filterPluginPages, FEEDBACK_ENABLED } from './components/shell'
-import { isEacModels } from './eac-models'
+import { filterEacChannelModels, isEacModels } from './eac-models'
 import { Overview } from './components/overview'
 import { t, getLocale as locale, switchLocale } from './i18n.mjs'
 import { managementTransport } from './management-transport'
@@ -35,7 +35,7 @@ const terminalName = platform === 'windows' ? 'PowerShell' : t('app.terminal')
 type Request = <T = any>(path: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal) => Promise<T>
 const messageOf = (error: unknown) => error instanceof Error ? error.name === 'TimeoutError' ? t('err.timeout') : error.message : t('err.requestFailed')
 const NO_PLUGIN_PAGES: PluginPageRecord[] = []
-const PERSISTENT_PAGES: Page[] = ['models', 'usage', 'settings']
+const PERSISTENT_PAGES: Page[] = ['models', 'usage', 'leaderboard', 'settings']
 const LocalStudio = pages['local-hub'].Component
 
 function LoginScreen({ request }: { request: Request }) {
@@ -96,6 +96,7 @@ const PageContent = memo(function PageContent({ name, resources, host, active, d
   else if (name === 'local-hub') content = <LocalStudio host={host} initialPage={studioPage} />
   else if (name === 'models') content = <Models summary={summary} host={host} active={active} onOpenStudio={openStudio} />
   else if (name === 'usage' && stats) content = <Usage stats={stats} host={host} active={active} />
+  else if (name === 'leaderboard') { const Component = pages.leaderboard.Component; content = <Component host={host} active={active} /> }
   else if ((name === 'channels' || name === 'eac') && channelSummary) content = <ChannelMount kind={name} summary={channelSummary} active={active} />
   else if (name === 'feedback' && !FEEDBACK_ENABLED) content = null
   else { const Component = pages[name as keyof typeof pages]?.Component; content = Component ? <Component summary={summary} stats={stats} version={summary.version} host={host} active={active} /> : null }
@@ -132,11 +133,14 @@ function App() {
   }, [])
   const resources = useMemo<RuntimeResources>(() => ({
     summary: new Resource<Summary>({ request: signal => request('/summary', undefined, 10000, signal), interval: 30000,
-      merge: (incoming, previous, changed) => ({
-        ...incoming, settings: changed && previous ? previous.settings : incoming.settings,
-        catalog: incoming.catalog.filter(row => !isEacModels(row)),
-        eacCatalog: incoming.catalog.filter(row => isEacModels(row)), eacPreview: [],
-      }) }),
+      merge: (incoming, previous, changed) => {
+        const catalog = incoming.catalog.filter(row => !isEacModels(row))
+        return {
+          ...incoming, settings: changed && previous ? previous.settings : incoming.settings,
+          catalog,
+          eacCatalog: filterEacChannelModels(catalog), eacPreview: [],
+        }
+      } }),
     stats: new Resource<Stats>({ request: signal => request('/stats', undefined, 10000, signal), interval: 15000 }),
   }), [request])
   const selectedShell = useResourceSelection(resources.summary, selectShell)

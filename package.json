@@ -45,6 +45,7 @@
     "manifest:check": "node scripts/build-manifest.mjs --check",
     "selftest": "node scripts/host-selftest.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test:architecture": "node scripts/architecture-governance-test.mjs",
     "build:legacy-payload": "node scripts/build-legacy-payload.mjs"
   },
   "files": [
@@ -86,6 +87,7 @@
     "src/gemini.js",
     "src/http.js",
     "src/kilo.js",
+    "src/leaderboard",
     "src/local-optimize.js",
     "src/loopback-fetch.js",
     "src/magpie-engine.js",
