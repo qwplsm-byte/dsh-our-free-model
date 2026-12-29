@@ -64,8 +64,8 @@ import { releaseNotesPubliclyAllowed } from './packages/standalone/release-notes
 import { createPickStats } from './src/picks.js'
 import { PluginUpdater, installationIsManaged } from './src/updater.js'
 import { compareVersions } from './src/semver.js'
-import { selfReload, watchPackage, isReloading, canSafelyHotReload } from './src/reload.js'
-import { rejectionFor, isLoopbackHost, connectionAdmissionView } from './src/trust.js'
+import { selfReload, watchPackage, isReloading, hostLoader, canSafelyHotReload } from './src/reload.js'
+import { rejectionFor, isLoopbackHost, bindConnectionAdmission } from './src/trust.js'
 import { resolveAttributionUserAgent } from './adapter/kernel.js'
 import { buildAggregateCatalog, discoverModels, isAggregateEntry, setEacAccessReader, testProvider, freshEacAuthorization, visibleModelRows } from './src/aggregate.js'
 import { comboSettingsView, COMBO_STRATEGIES, hasComboCycle, isComboEntry, normalizeCombos, previewCombo } from './src/combos.js'
@@ -262,9 +262,8 @@ export function apply(ctx, config) {
     : (explicitCandidate !== undefined ? Promise.resolve(explicitCandidate) : undefined)
   const { settings, stats, availability } = stores
   let leaderboard
-  try { leaderboard = createLeaderboard({ dataDir, stats, logger }) }
-  catch (error) { logger.warn?.(`our-free-model leaderboard: disabled (${error?.code ?? 'INIT_FAILED'})`) }
-  leaderboard?.start()
+  try { leaderboard = createLeaderboard({ dataDir }) }
+  catch { logger.warn?.('our-free-model leaderboard: disabled') }
   const previousInstalledVersion = String(settings.get().installedVersion ?? '')
   const releaseEacSettings = setEacSettingsReader(() => settings.get())
   ctx.effect(() => () => releaseEacSettings(), 'our-free-model: EAC settings')
@@ -413,15 +412,18 @@ export function apply(ctx, config) {
     }
     const egress = await eacProxyStatus(`${eacGatewayRoot(credential)}/auth/status`)
     const signal = AbortSignal.timeout(15_000)
-    let receivedResponse = false
+    let response
     try {
-      const response = await directFetch(`${eacGatewayRoot(credential)}/auth/status`, {
+      response = await directFetch(`${eacGatewayRoot(credential)}/auth/status`, {
         headers: { accept: 'application/json', ...(local === null ? {} : { 'x-ofm-user': local.token }) },
         signal,
       })
-      receivedResponse = true
-      const data = await response.json().catch(() => null)
-      if (!response.ok || typeof data?.authorized !== 'boolean') throw new Error('bad answer')
+      if (!response.ok) {
+        discardResponseBody(response)
+        throw new Error('gateway-status')
+      }
+      const data = await response.json()
+      if (typeof data?.authorized !== 'boolean') throw new Error('bad answer')
       const result = {
         ...base,
         configured: data.configured === true,
@@ -440,7 +442,7 @@ export function apply(ctx, config) {
     } catch (error) {
       const fallback = {
         ...base, authorized: local !== null, checkedAt: Date.now(),
-        ...eacStatusFailure(error, { receivedResponse, timedOut: signal.aborted, egress }),
+        ...eacStatusFailure(error, { response, timedOut: signal.aborted, egress }),
       }
       return generation === statusGeneration ? publishAccess(fallback) : eacAuthCache.data
     }
@@ -589,7 +591,7 @@ export function apply(ctx, config) {
   }
   /** The status payload, including the per-version prompt gate the browser uses. */
   function updateView() {
-    const hotReloadAvailable = canSafelyHotReload(ctx.loader, PKG_URL.href)
+    const hotReloadAvailable = canSafelyHotReload(hostLoader(ctx), PKG_URL.href)
     const status = {
       ...updater.status(),
       hotReloadAvailable,
@@ -801,6 +803,10 @@ export function apply(ctx, config) {
     sealedCredential: () => {
       const lane = sealedCredentialOf()
       return lane?.mode === 'worker' ? { ...lane, userToken: readEacUser()?.token ?? null } : lane
+    },
+    onSealedStarRequired: () => {
+      statusGeneration++
+      publishAccess({ ...eacAuthCache.data, unverified: true })
     },
     onSealedUnavailable: () => logger.warn?.('our-free-model: the sealed lane is not available in this composition (no recognized host profile); its models stay hidden'),
     onTopology: () => emitTopology(),
@@ -1385,7 +1391,7 @@ export function apply(ctx, config) {
     const status = updater.status()
     if (status.applying) throw new Error('an upgrade is already running')
     if (status.recoveryRequired) throw new Error('restore the retained upgrade backup before reloading')
-    if (status.restartRequired || !canSafelyHotReload(ctx.loader, PKG_URL.href)) {
+    if (status.restartRequired || !canSafelyHotReload(hostLoader(ctx), PKG_URL.href)) {
       return { ok: false, error: 'safe hot reload is unavailable in this host; restart the host to load installed files', restored: true, restartRequired: true }
     }
     const result = await selfReload(ctx, { logger, packageUrl: PKG_URL.href, entryUrl: ENTRY_URL })
@@ -1407,7 +1413,7 @@ export function apply(ctx, config) {
         // keep using the proxy while the owned legacy process releases its image.
         beforeInstall: async () => { resumeEngine = await magpieEngine.pauseForUpgrade() },
         activate: async (installed, candidateUrl) => {
-          if (!canSafelyHotReload(ctx.loader, PKG_URL.href)) {
+          if (!canSafelyHotReload(hostLoader(ctx), PKG_URL.href)) {
             return { ok: false, error: 'safe hot reload is unavailable in this host; restart the host to load installed files', restored: true, restartRequired: true }
           }
           pending = { version: installed.version }
@@ -1444,7 +1450,7 @@ export function apply(ctx, config) {
    */
   let watcher = undefined
   function syncWatcher() {
-    const safeReload = canSafelyHotReload(ctx.loader, PKG_URL.href)
+    const safeReload = canSafelyHotReload(hostLoader(ctx), PKG_URL.href)
     if (!managed && settings.get().autoReloadWatch === true && !safeReload) {
       settings.update({ autoReloadWatch: false })
       settings.flush()
@@ -1479,24 +1485,7 @@ export function apply(ctx, config) {
    * the `ctx.inject` at the end of this section).
    */
   const optional = service => (typeof ctx.get === 'function' ? ctx.get(service) : undefined)
-  /**
-   * The trust fence's view of the connection service, looked up per request.
-   *
-   * The browser half publishes `connection` after plugins have loaded, so reading
-   * it once here would freeze in "absent" and leave every request on the replica
-   * fence for the life of the process. The view takes the service *thunk* rather
-   * than the service, and its `admit` answers `undefined` — not a no-op function
-   * — while the service is missing, which is what makes the fence fall through to
-   * its own structural check instead of reading as "admitted".
-   */
-  let admittedConnection
-  ctx.inject(['connection', 'connection.authentication'], scoped => {
-    scoped.effect(() => {
-      admittedConnection = typeof scoped.get === 'function' ? scoped.get('connection') : undefined
-      return () => { admittedConnection = undefined }
-    }, 'our-free-model: connection trust')
-  })
-  const fenceConnection = connectionAdmissionView(() => admittedConnection ?? optional('connection'))
+  const fenceConnection = bindConnectionAdmission(ctx)
   // ── the absorbed free-channel pack ──────────────────────────────────────────
   /**
    * The 白嫖 channels — LobsterAI
@@ -2061,10 +2050,10 @@ export function apply(ctx, config) {
     const closing = magpieEngine.close()
     const studioClosing = pluginStudio?.close()
     const marketClosing = marketStatsClient?.then(client => client?.close())
-    leaderboard?.dispose()
+    const leaderboardClosing = leaderboard?.dispose()
     modelRuntime.dispose()
     stores.dispose()
-    return Promise.all([closing, optionalWorkbench.close(), extensionsClosing, nativeClosing, studioClosing, marketClosing])
+    return Promise.all([closing, optionalWorkbench.close(), extensionsClosing, nativeClosing, studioClosing, marketClosing, leaderboardClosing])
       .finally(() => localGateway.close())
   }, 'our-free-model: stores')
 
@@ -2453,6 +2442,7 @@ async function readMarketStats(client, registry) {
 }
 
 export function createApiRoutes(deps) {
+  const leaderboardApi = createLeaderboardApi(deps.leaderboard)
   return async function handler(req, res, peer) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const marker = '/api/our-free-model'
@@ -2463,7 +2453,6 @@ export function createApiRoutes(deps) {
     const studio = routePath === '/studio' || routePath.startsWith('/studio/') ? deps.studio?.() : null
     if (studio) return studio.handle(req, res, peer, deps.connection, deps.onAdmissionRejection)
     const rejection = rejectionFor(req, deps.connection, deps.onAdmissionRejection, peer)
-    const leaderboardApi = deps.leaderboard ? createLeaderboardApi(deps.leaderboard) : null
     const send = (status, payload) => {
       const body = JSON.stringify(payload)
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
@@ -2484,10 +2473,8 @@ export function createApiRoutes(deps) {
     try {
       if (routePath.startsWith('/native/')) return await serveCandidateRpc(deps.nativeCandidate, req, res, routePath.slice('/native/'.length))
       if (routePath === '/leaderboard' || routePath.startsWith('/leaderboard/')) {
-        if (leaderboardApi === null) return send(503, { error: { code: 'LEADERBOARD_UNAVAILABLE', message: 'Leaderboard is not enabled' } })
         const suffix = routePath.slice('/leaderboard'.length) || '/'
-        const body = method === 'GET' || method === 'DELETE' ? {} : await readJson(req)
-        const result = await leaderboardApi.dispatch({ method, path: suffix, query: url.searchParams, body })
+        const result = await leaderboardApi.dispatch({ method, path: suffix, query: url.searchParams, readBody: () => readJson(req) })
         return send(result.status, result.body)
       }
       if (routePath === '/engine/optional' && method === 'GET') {

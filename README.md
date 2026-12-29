@@ -95,6 +95,8 @@ dsh plugin --profile web add @ebony-vinyl/dsh-our-free-model
 
 <a name="安装遇到问题"></a>把 `dsh-our-free-model` 追加到 `dsh.profile.bundles`，安装包文件名应与仓库版本一致。详见[安装与排错](docs/install.md)。
 
+DSH 宿主没有提供加载器时，仍可查看插件状态。更新后请重启宿主使新代码生效。
+
 <a name="这是什么"></a><a name="模型从哪里来"></a><a name="界面"></a><a name="功能详解"></a>
 
 ## 核心能力<img src="docs/images/rails/p-fish.svg" width="26" alt="" align="middle">
@@ -122,6 +124,8 @@ TRAE 的模型总数按启用账号合并去重。展开列表可查看各账号
 OFM 是客户端，不托管、不修改、不过滤上游模型的输出。回答可能有误，请遵守所用服务的条款。并行对话请传会话 ID，缺失 ID 的请求会共用全局会话。详见[已知边界](docs/features.md#已知边界)。
 
 EAC 需使用[受支持的宿主](docs/features.md#账号渠道与-eac)，并经 GitHub 授权并给仓库点 Star，模型以网关实际开放情况为准。中国大陆以外可能无法访问。EAC 协付会转发完整请求，包括提示词、上下文、工具结果和附件，运营方能看到正文。留存、训练和删除政策仍待确认。
+
+[用量排行榜](docs/features.md#用量排行榜)默认关闭。使用与 EAC 授权相同的 GitHub 账号登录并开启「参与排行榜」后，可查看用户榜和生态概览。是否公开昵称由你单独选择。
 
 凭据文件只存本机，调用模型、查询额度或刷新令牌时会向所选服务商发送认证材料。详见[网络与隐私边界](docs/privacy-and-network.md)。
 

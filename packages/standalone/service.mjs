@@ -506,8 +506,8 @@ export async function startStandalone({
     }
     stores = createRuntimeStores({ dataDir, logger })
     marketStatsClient = await openMarketStats({ dataDir })
-    try { leaderboard = createLeaderboard({ dataDir, stats: stores.stats, logger }) }
-    catch (error) { logger.warn?.(`our-free-model leaderboard: disabled (${error?.code ?? 'INIT_FAILED'})`) }
+    try { leaderboard = createLeaderboard({ dataDir }) }
+    catch { logger.warn?.('our-free-model leaderboard: disabled') }
     const { settings } = stores
     const savedPort = settings.get().standalonePort
     const requestedPort = port ?? (Number.isInteger(savedPort) && savedPort >= 0 && savedPort <= 65535 ? savedPort : 18900)
@@ -609,6 +609,7 @@ export async function startStandalone({
     runtime = createModelRuntime({
       ...stores, settings: localGateway.runtimeSettings, logger, attributionUserAgent: `${PRODUCT}/${VERSION}`,
       sealedCredential: eac.credential,
+      onSealedStarRequired: eac.invalidateVerification,
       subscriptionRuntime: combinedSubscriptionRuntime,
       extensionRuntime: extensions,
       eacAccess,
@@ -789,7 +790,6 @@ export async function startStandalone({
     })
     onStartupStage?.('SERVICE_FINALIZE')
     management.setPort(listener.port)
-    leaderboard?.start()
     localHubReady = localHub.start().catch(error => {
       if (stopped || (!isolateHubStorageFailure && !backgroundLocalHub)) throw error
       unavailableHub = pausedHubForStorageError(error)

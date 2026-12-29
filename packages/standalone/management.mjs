@@ -22,7 +22,7 @@ import {
 import { freeLaneExitSnapshot, clearLaneExits, laneProxyEcho, egressOutlet, outletLabel, normalizeSubscriptionInterval } from '../../src/egress.js'
 import { createWorkbench } from './workbench.mjs'
 import { createAgentSessionGraph } from './agent-sessions.mjs'
-import { createProviderManagement } from './providers.mjs'
+import { createProviderLifetimes, createProviderManagement } from './providers.mjs'
 import { createWorkbenchLibrary, resolveWorkbenchDataDir } from './library.mjs'
 import { createRoutingManagement } from './routing.mjs'
 import { createDesktopUpdater } from './desktop-update.mjs'
@@ -403,7 +403,7 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
   // from `process` so the Windows-only update flow stays exercisable on a test
   // runner that is neither (`desktop-update.mjs` already takes them this way).
   const desktopUpdate = createDesktopUpdater({ dataDir: info().dataDir, version: process.env.OFM_DESKTOP_VERSION, platform: desktopPlatform, arch: desktopArch })
-  const leaderboardApi = leaderboard ? createLeaderboardApi(leaderboard) : null
+  const leaderboardApi = createLeaderboardApi(leaderboard)
   let bootstrap = { token: crypto.randomBytes(32).toString('base64url'), until: Date.now() + BOOTSTRAP_MS }
   const sessions = new Map()
   const privilegedSessions = new Set()
@@ -513,17 +513,19 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
   }) : undefined
   const emptyAggregate = Object.freeze({})
   const readAggregate = () => stores.settings.get().aggregate ?? emptyAggregate
+  const lifetimes = createProviderLifetimes()
   const commitAggregate = (expected, next) => {
     if (readAggregate() !== expected) return false
     try { persist({ aggregate: next }) } catch { throw c10Fault('settings_write_failed') }
+    lifetimes.committed(expected, readAggregate())
     runtime.syncAggregateCatalog()
     return true
   }
   const localModels = runtime ? createLocalModels({
-    readAggregate, commitAggregate, defaultBaseUrls: media?.defaultLocalBaseUrls,
+    readAggregate, commitAggregate, onlyTestChanged: lifetimes.onlyTestChanged, defaultBaseUrls: media?.defaultLocalBaseUrls,
     benchmark: (id, { signal }) => benchmarkLocalModel(readAggregate, id, signal),
   }) : undefined
-  const providerManagement = runtime ? createProviderManagement({ stores, runtime, persist, localModels }) : undefined
+  const providerManagement = runtime ? createProviderManagement({ stores, runtime, persist, localModels, lifetimes }) : undefined
 
   function multimodalView() {
     const { speechModels, asrModels, ...capabilities } = media.eacModels.describe()
@@ -1054,10 +1056,12 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
       privilegedSessions.delete(cookie(req))
       json(res, 200, { ok: true }, { 'set-cookie': clearCookie() })
     } else if (pathname === `${PREFIX}/leaderboard` || pathname.startsWith(`${PREFIX}/leaderboard/`)) {
-      if (leaderboardApi === null) throw fail(503, msg(req, '排行榜服务未启用', 'Leaderboard is not enabled'))
       const suffix = pathname.slice(`${PREFIX}/leaderboard`.length) || '/'
-      const body = method === 'GET' || method === 'DELETE' ? {} : await readBody(req)
-      const result = await leaderboardApi.dispatch({ method, path: suffix, query: new URL(req.url ?? '/', 'http://localhost').searchParams, body })
+      const result = await leaderboardApi.dispatch({
+        method, path: suffix, query: new URL(req.url ?? '/', 'http://localhost').searchParams,
+        hasBody: !!req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0,
+        readBody: () => readBody(req),
+      })
       json(res, result.status, result.body)
     } else if (pathname === `${PREFIX}/desktop-update` && method === 'GET') {
       json(res, 200, desktopStatus())

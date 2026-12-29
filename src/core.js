@@ -244,7 +244,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { FreeModelAdapter, ROUTE_MAIN as ROUTE_MAIN2, ROUTE_REGION as ROUTE_REGION2, accountChannelCatalog } from "./adapter.js";
 import { buildCatalog, buildEacCatalog, buildKiloCatalog, catalogFamilyKeys, freeListingRows, isEacEntry, isKiloEntry, parseListing, reviveKiloCatalog } from "./catalog.js";
-import { discoverModels, currentMetadata, buildAggregateCatalog, isAggregateEntry } from "./aggregate.js";
+import { bindProviderLifetime, discoverModels, currentMetadata, buildAggregateCatalog, isAggregateEntry } from "./aggregate.js";
 import { routingHealth } from "./health-stats.js";
 import { autoComboDraft, buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from "./combos.js";
 import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, buildModelVisibility, migrateStats, pruneDays, recordTurn, recordUsage, isModelHidden as isModelHidden2 } from "./store.js";
@@ -314,6 +314,8 @@ function createModelRuntime({
   sealedCredential = () => null,
   onSealedUnavailable = () => {
   },
+  onSealedStarRequired = () => {
+  },
   onTopology = () => {
   },
   eacAccess = null,
@@ -341,6 +343,7 @@ function createModelRuntime({
   let egress = availability.get().egress ?? null;
   let gatewayLatency = { ms: 0, at: 0 };
   let disposed = false;
+  let providerLifetime;
   const lifetime = new AbortController();
   let egressGeneration = 0;
   const rebuildCatalog = () => {
@@ -525,31 +528,32 @@ function createModelRuntime({
   }
   const LISTING_MIN_INTERVAL_MS = 10 * 6e4;
   let lastListingAt = 0;
+  let lastListingOk = false;
   async function refreshCatalogOnce({ probe, force, throttleListing, periodic }) {
     const sources = {};
-    let rows = null;
     if (throttleListing === true && !force && Date.now() - lastListingAt < LISTING_MIN_INTERVAL_MS && freeCatalog.length > 0) {
-      sources.free = { ok: true, count: freeCatalog.length, skipped: "recent" };
+      sources.free = { ok: lastListingOk, count: freeCatalog.length, skipped: "recent" };
     } else {
+      let rows = [];
       try {
-        const listing = parseListing(await fetchListing());
-        if (listing.length > 0) rows = freeListingRows(listing);
+        rows = freeListingRows(parseListing(await fetchListing()));
         lastListingAt = Date.now();
       } catch (error) {
         if (!disposed) logger.warn?.(`our-free-model: model listing refresh failed (${error?.message ?? error}); keeping the cached catalog`);
       }
+      if (disposed) return { catalog, sources };
+      lastListingOk = rows.length > 0;
+      if (lastListingOk) {
+        freeCatalog = buildCatalog(rows);
+        const at = Date.now();
+        catalogStore.update({ at, entries: rows });
+        catalogStore.flush();
+        settings.update({ catalogSyncedAt: at });
+      } else {
+        freeCatalog = materializeCatalog(catalogStore.get().entries ?? []);
+      }
+      sources.free = { ok: lastListingOk, count: freeCatalog.length };
     }
-    if (disposed) return { catalog, sources };
-    if (rows !== null) {
-      freeCatalog = buildCatalog(rows);
-      const at = Date.now();
-      catalogStore.update({ at, entries: rows });
-      catalogStore.flush();
-      settings.update({ catalogSyncedAt: at });
-    } else if (sources.free === void 0) {
-      freeCatalog = materializeCatalog(catalogStore.get().entries ?? []);
-    }
-    if (sources.free === void 0) sources.free = { ok: rows !== null, count: freeCatalog.length };
     if (!periodic) sources.sealed = await refreshSealedRoster();
     if (disposed) return { catalog, sources };
     sources.kilo = { ok: await refreshKiloRoster(), count: kiloCatalog.length };
@@ -557,10 +561,13 @@ function createModelRuntime({
     const section = settings.get().aggregate;
     if (section?.enabled) await Promise.all(Object.entries(section.providers ?? {}).map(async ([id, value]) => {
       if (id === "eac_models" || !value?.enabled || value.managedLocal || !value.modelMetadata && !value.discovered?.length) return;
-      const snapshot = await discoverModels(section, id, { signal: lifetime.signal, force });
+      const generation = providerLifetime?.(id, value);
+      const snapshot = await discoverModels(section, id, { signal: lifetime.signal, force, lifetime: generation });
       const latest = settings.get().aggregate;
-      if (disposed || !snapshot || snapshot === currentMetadata(id, value) || latest?.providers?.[id] !== value) return;
-      const updated = { ...value, discovered: snapshot.rows.map((row) => row.id), modelMetadata: snapshot };
+      const current = latest?.providers?.[id];
+      if (disposed || !snapshot || snapshot === currentMetadata(id, value) || !current) return;
+      if (current !== value && (!generation || providerLifetime(id, current) !== generation || current.modelMetadata !== value.modelMetadata || current.discovered !== value.discovered)) return;
+      const updated = { ...current, discovered: snapshot.rows.map((row) => row.id), modelMetadata: snapshot };
       settings.update({ aggregate: { ...latest, providers: { ...latest.providers, [id]: updated } } });
       settings.flush?.();
     }));
@@ -619,6 +626,7 @@ function createModelRuntime({
     } catch (error) {
       if (disposed) return;
       if (stale()) return { ok: false, count: sealedCatalog.length, skipped: true };
+      if (error?.code === CODE.starRequired) onSealedStarRequired();
       if (error?.code === CODE.credential) {
         sealedCatalog = [];
         catalogStore.update({ sealIds: [] });
@@ -802,6 +810,9 @@ function createModelRuntime({
     );
   }
   return {
+    [bindProviderLifetime](lookup) {
+      providerLifetime = lookup;
+    },
     suggestCombo,
     testModel,
     state,

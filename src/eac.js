@@ -34,7 +34,7 @@ import { Readable } from 'node:stream'
 // Web-stream adapter: http.js's readHead/readSse speak getReader(), so the
 // node:http response is converted into a proper WHATWG ReadableStream.
 import { ReadableStream } from 'node:stream/web'
-import { CODE, UpstreamError, classifyFailure, classifyStreamFailure, readHead, readSse, replayStream, sniffBody, transportCause } from './http.js'
+import { CODE, STAR_REQUIRED_MESSAGE, UpstreamError, classifyFailure, classifyStreamFailure, readHead, readSse, replayStream, sniffBody, transportCause } from './http.js'
 import { readEacUser } from './eac-user.js'
 import { parseRetryAfterMs } from './accounts/core/upstream-signals.js'
 import { egressOutlet, openTunnel } from './egress.js'
@@ -326,26 +326,42 @@ function laneUserToken() {
 export { laneFetch as directFetch }
 
 const EAC_CONNECTION_FAILURES = new Set([
-  'ECONNREFUSED', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'ENOTFOUND',
-  'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT',
+  'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ENOTFOUND', 'EAI_AGAIN',
 ])
 
-function eacConnectionFailed(error, depth = 0) {
-  if (error === null || typeof error !== 'object' || depth === 4) return false
-  if (EAC_CONNECTION_FAILURES.has(error.code) || error.name === 'TimeoutError') return true
+function eacConnectionFailure(error, depth = 0) {
+  if (error === null || typeof error !== 'object' || depth === 4) return null
+  if (error.name === 'TimeoutError' || error.code === 'ETIMEDOUT' || error.code === 'UND_ERR_CONNECT_TIMEOUT') return 'timeout'
+  if (error.code === 'ECONNRESET') return 'reset'
+  if (EAC_CONNECTION_FAILURES.has(error.code)) return 'unreachable'
   if (error instanceof AggregateError && error.errors.length > 0) {
-    return error.errors.every(cause => eacConnectionFailed(cause, depth + 1))
+    const failures = error.errors.map(cause => eacConnectionFailure(cause, depth + 1))
+    if (failures.includes('reset')) return 'reset'
+    if (failures.includes(null)) return null
+    return failures.every(reason => reason === 'timeout') ? 'timeout' : 'unreachable'
   }
-  return eacConnectionFailed(error.cause, depth + 1)
+  return eacConnectionFailure(error.cause, depth + 1)
 }
 
 /** Safe diagnostics for a failed status probe. An HTTP response proves reachability. */
-export function eacStatusFailure(error, { receivedResponse, timedOut, egress }) {
-  const unreachable = !receivedResponse && (timedOut || eacConnectionFailed(error))
+export function eacStatusFailure(error, { response, receivedResponse = response != null, timedOut, egress }) {
+  const failure = timedOut ? 'timeout' : eacConnectionFailure(error)
+  // A reset can interrupt a live response and does not establish an outage.
+  const unreachable = !receivedResponse && (failure === 'timeout' || failure === 'unreachable')
   const egressCode = /^EAC_EGRESS_[A-Z_]+$/.test(error?.code ?? '') ? error.code : ''
+  // Match the login gateway codes. Never infer a status from a response body or a thrown error.
+  const status = response?.status
+  const httpFailure = !response?.ok && Number.isInteger(status) && status >= 300 && status <= 599
+  let code = 'EAC_GATEWAY_INVALID_RESPONSE'
+  if (httpFailure) {
+    code = status === 401 ? 'EAC_AUTH_REQUIRED' : status === 403 ? 'EAC_GATEWAY_FORBIDDEN' : 'EAC_GATEWAY_HTTP'
+  } else if (failure === 'timeout') code = 'EAC_GATEWAY_TIMEOUT'
+  else if (failure === 'reset') code = 'EAC_GATEWAY_FAILED'
+  else if (unreachable) code = 'EAC_GATEWAY_UNREACHABLE'
   const network = {
     gateway: receivedResponse ? 'reachable' : unreachable || error?.code === 'EAC_EGRESS_UNRESPONSIVE' ? 'unreachable' : 'unknown',
-    code: egressCode || (unreachable ? 'EAC_GATEWAY_UNREACHABLE' : 'EAC_GATEWAY_INVALID_RESPONSE'),
+    code: egressCode || code,
+    ...(httpFailure ? { gatewayStatus: status } : {}),
   }
   if (egress !== undefined) network.egress = {
     ...egress,
@@ -370,6 +386,7 @@ export function eacNetworkDiagnostics({ auth, settings = {}, egress = {} }) {
     : gateway === 'unreachable' ? 'EAC_GATEWAY_UNREACHABLE' : '')
   return {
     gateway, code, checkedAt: auth?.checkedAt ?? 0,
+    ...(Number.isInteger(auth?.network?.gatewayStatus) ? { gatewayStatus: auth.network.gatewayStatus } : {}),
     egress: {
       enabled, active, mode: enabled && ['subscription', 'client'].includes(settings.egress?.mode) ? settings.egress.mode : 'system-or-direct',
       source: selected?.source ?? (active ? 'custom' : 'direct'),
@@ -541,8 +558,16 @@ function errorPageMessage(text, status) {
   return head.slice(0, 300) || `HTTP ${status}`
 }
 
+// The gateway checks Star access separately for each directory and chat request.
+function starRefusal(status, payload) {
+  if (status === 403 && payload?.error?.code === 'star_required') {
+    return new UpstreamError(STAR_REQUIRED_MESSAGE, CODE.starRequired, { status: 403, statusCode: 403 })
+  }
+}
+
 /** One listing round: `GET {base}/models`. Returns the parsed JSON document. */
 export async function fetchSealedListing(credential, { signal, timeoutMs = LISTING_TIMEOUT_MS } = {}) {
+  if (signal?.aborted) throw new UpstreamError('request aborted', CODE.aborted)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   timer.unref?.()
@@ -557,7 +582,8 @@ export async function fetchSealedListing(credential, { signal, timeoutMs = LISTI
       const text = await response.text()
       try { payload = JSON.parse(text) } catch { payload = { error: { message: errorPageMessage(text, response.status) } } }
       if (url !== listingUrl && ([400,404,405,406,422].includes(response.status) || (response.ok && !listingRows(payload)))) continue
-      if (!response.ok) throw classifyFailure(response.status, payload)
+      if (callerAborted) throw new UpstreamError('request aborted', CODE.aborted)
+      if (!response.ok) throw starRefusal(response.status, payload) ?? classifyFailure(response.status, payload)
       if (payload?.error || !listingRows(payload)) throw new UpstreamError('Invalid model listing', CODE.server)
       if (!Array.isArray(payload.data)) payload = { data: listingRows(payload) }
       break
@@ -567,13 +593,15 @@ export async function fetchSealedListing(credential, { signal, timeoutMs = LISTI
     if (credential.mode === 'worker' && response.headers?.get?.('x-ofm-model-directory') === '1'
       && Array.isArray(payload?.data) && new URL(listingUrl).protocol === 'https:') {
       const url = credential.base + '/eac/models'
+      let refusal
       try {
         const extra = await laneFetch(url, { headers: headersFor(credential, 'GET', url, ''), signal: controller.signal })
-        if (!extra.ok) await extra.body?.cancel()
+        if (extra.status === 403) refusal = starRefusal(extra.status, JSON.parse(await extra.text()))
+        else if (!extra.ok) await extra.body?.cancel()
         else {
           const directory = JSON.parse(await extra.text())
           for (const row of Array.isArray(directory?.data) ? directory.data : []) {
-            if (['chat', 'vision'].includes(row?.kind) && typeof row.id === 'string' && /^[a-z0-9][a-z0-9._-]{0,159}$/i.test(row.id)) {
+            if (['chat', 'vision'].includes(row?.kind) && typeof row.id === 'string' && /^[a-z0-9][a-z0-9._:/-]{0,199}$/i.test(row.id)) {
               payload.data.push({ id: 'eac-managed/' + row.id, vision: row.kind === 'vision',
                 ...Object.fromEntries(['x_ofm_recommended', 'x_ofm_popular', 'x_ofm_badge', 'x_ofm_sort_weight']
                   .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
@@ -584,6 +612,9 @@ export async function fetchSealedListing(credential, { signal, timeoutMs = LISTI
       } catch (error) {
         if (callerAborted || signal?.aborted) throw error
       }
+      // A verification refusal invalidates the whole listing, even if the shared rows succeeded.
+      if (callerAborted) throw new UpstreamError('request aborted', CODE.aborted)
+      if (refusal) throw refusal
     }
     return payload
   } catch (error) {
@@ -636,8 +667,18 @@ export async function postSealedStreamed({ credential, body, signal, onData, tim
     const text = await response.text().catch(() => '')
     if (signal?.aborted === true) throw new UpstreamError('request aborted', CODE.aborted)
     let payload
-    try { payload = JSON.parse(text) } catch { payload = { error: { message: errorPageMessage(text, response.status) } } }
-    throw classifyFailure(response.status, payload, setRetry)
+    try { payload = JSON.parse(text) } catch {
+      throw classifyFailure(response.status, { error: { message: errorPageMessage(text, response.status) } }, setRetry)
+    }
+    // The worker's two pre-relay model denials carry only error.message.
+    // Match the route as well, leaving typed errors and other 403s alone.
+    const unavailable = managed ? 'model unavailable' : 'model is not available on this lane'
+    if (credential.mode === 'worker' && response.status === 403 && payload?.error?.message === unavailable
+      && Object.keys(payload).length === 1 && Object.keys(payload.error).length === 1
+      && !response.headers.get('proxy-authenticate')) {
+      throw new UpstreamError(unavailable, CODE.permission, { status: 403, type: 'permission_error' })
+    }
+    throw starRefusal(response.status, payload) ?? classifyFailure(response.status, payload, setRetry)
   }
   if (response.body === null) throw new UpstreamError('model stream returned no body', CODE.empty)
 
