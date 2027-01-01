@@ -1,3 +1,4 @@
+import { zcodeSignal, startSuspended } from './upstream-error.js'
 /**
  * ZCode channel: product constants, captcha policy, and the ordered classifier.
  *
@@ -23,9 +24,6 @@
  */
 
 import { ACCOUNT_ERROR_CODES } from '../../core/errors.js'
-import { isZcodeStartPlanSuspended, readZcodeErrorBody } from './upstream-error.js'
-
-export { isZcodeStartPlanSuspended as isStartPlanSuspended }
 
 export const PROVIDER_ID = 'zcode'
 
@@ -120,33 +118,12 @@ export function sortLevels(levels) {
  * @returns {boolean}
  */
 export function isQuotaExhausted(status, body) {
-  const { codes, messages } = readZcodeErrorBody(body)
-  if (codes.has('3009')) return false
-  if (codes.has('1005') || codes.has('1113')) return true
-  return messages.some(message => /余额不足|exceed quota limit|quota (has been )?exhausted/i.test(message))
+  const { code, message } = zcodeSignal(body)
+  if (code === '3009' || (status === 429 && ['3008', '3010'].includes(code))) return false
+  return ['1113', '1005'].includes(code) || /余额不足|exceed quota limit|quota (has been )?exhausted/i.test(message)
 }
 
-export function isEmptyAcknowledgment(status, body) {
-  if (status !== 200 || body === null || typeof body !== 'object' || Array.isArray(body)) return false
-  if (body.code !== 0 && body.code !== '0') return false
-  const hasResult = value => {
-    if (value === null || value === undefined || value === '') return false
-    if (Array.isArray(value)) return value.some(hasResult)
-    if (typeof value === 'object') {
-      return Object.entries(value).some(([key, child]) => {
-        if (value === body) {
-          if (['code', 'status', 'success', 'request_id', 'requestId', 'trace_id', 'traceId', 'timestamp'].includes(key)) return false
-          if (['logid', 'log_id', 'logId'].includes(key)
-            && (typeof child === 'string' || typeof child === 'number')) return false
-          if (['msg', 'message'].includes(key) && typeof child === 'string') return false
-        }
-        return hasResult(child)
-      })
-    }
-    return typeof value !== 'string' || value.trim().length > 0
-  }
-  return !hasResult(body)
-}
+export { isEmptyAcknowledgment } from './upstream-error.js'
 
 /**
  * Is this a captcha rejection?
@@ -155,7 +132,7 @@ export function isEmptyAcknowledgment(status, body) {
  * @returns {boolean}
  */
 export function isCaptchaRejected(body) {
-  return readZcodeErrorBody(body).codes.has('3007')
+  return zcodeSignal(body).code === '3007'
 }
 
 /**
@@ -165,7 +142,7 @@ export function isCaptchaRejected(body) {
  * @returns {boolean}
  */
 export function isConcurrencyLimited(body) {
-  return readZcodeErrorBody(body).codes.has('3009')
+  return zcodeSignal(body).code === '3009'
 }
 
 /**
@@ -175,7 +152,7 @@ export function isConcurrencyLimited(body) {
  * @returns {boolean}
  */
 export function isUnusualActivity(body) {
-  return readZcodeErrorBody(body).messages.some(message => /unusual activity|异常活动|risk control/i.test(message))
+  return /unusual activity|异常活动|risk control/i.test(zcodeSignal(body).message)
 }
 
 /**
@@ -186,14 +163,12 @@ export function isUnusualActivity(body) {
  * @returns {string}
  */
 export function classifyHttp(status, body) {
-  // Structured suspension first so digits in metadata/logid cannot reclassify it.
-  if (isZcodeStartPlanSuspended(status, body)) return 'permission'
-  const { codes, messages } = readZcodeErrorBody(body)
-  // Captcha next: it is a rate class, and reading it as quota parks the model for a day.
-  if (codes.has('3007')) return 'captcha'
-  if (isUnusualActivity(body)) return 'permission'
-  if (codes.has('1113') || messages.some(message => message.includes('余额不足'))) return 'quota-exceeded'
-  if (status === 401 || codes.has('1002')) return 'auth'
+  // Captcha first: it is a rate class, and reading it as quota parks the model for a day.
+  if (isCaptchaRejected(body)) return 'captcha'
+  if (startSuspended(status, body) || isUnusualActivity(body)) return 'permission'
+  const { code, message } = zcodeSignal(body)
+  if (['1113', '1005'].includes(code) || message.includes('余额不足')) return 'quota-exceeded'
+  if (status === 401 || code === '1002') return 'auth'
   if (status === 429) return 'soft-rate'
   if (status >= 500) return 'server'
   if (status === 400) return 'client'

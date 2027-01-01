@@ -91,8 +91,6 @@ function readThinking(entry: Record<string, unknown>): Pick<QoderFallbackModel, 
 }
 
 function readPromotion(entry: Record<string, unknown>): QoderModelPromotion | undefined {
-  // Upstream Qoder catalogs occasionally spell `promotion` as `prommotion`
-  // (observed in ofm-extensions/packages/qoder/protocol.mjs).
   const promotion = asRecord(entry.promotion) ?? asRecord(entry.prommotion)
   if (promotion === undefined) return undefined
   const active = promotion.active === true

@@ -66,11 +66,6 @@ export function raccoonHttpQuota(status, body) {
   if (status === 402 || paymentRequired || (status === 400 && balanceMessage)) return 'quota'
 }
 
-const OBJECT_SCHEMA_KEYS = new Set([
-  'description', 'title', '$comment', 'default', 'examples', 'readOnly', 'writeOnly', 'deprecated',
-  'type', 'properties', 'required', 'additionalProperties',
-])
-
 /**
  * Raccoon needs an object shape for argument-less tools (#2768). Keep any
  * unrecognized constraint, reference, or non-object type as supplied.
@@ -78,19 +73,19 @@ const OBJECT_SCHEMA_KEYS = new Set([
  * @returns {unknown}
  */
 export function normalizeRaccoonToolParameters(parameters) {
+  if (parameters === undefined) return { type: 'object', properties: {} }
   const schema = asRaccoonRecord(parameters)
   if (schema === undefined) return parameters
   const prototype = Object.getPrototypeOf(schema)
   if (prototype !== Object.prototype && prototype !== null) return parameters
-  if (Reflect.ownKeys(schema).some(key => typeof key !== 'string' || !OBJECT_SCHEMA_KEYS.has(key))) return parameters
-
+  const allowed = ['type', 'properties', 'required', 'additionalProperties', 'title', 'description']
+  if (Reflect.ownKeys(schema).some(key => !allowed.includes(key))) return parameters
   const hasType = Object.hasOwn(schema, 'type')
   const hasProperties = Object.hasOwn(schema, 'properties')
   const hasRequired = Object.hasOwn(schema, 'required')
   if (hasType && (schema.type !== 'object' || hasProperties)) return parameters
   if (hasProperties && asRaccoonRecord(schema.properties) === undefined) return parameters
   if (hasRequired && (!Array.isArray(schema.required) || schema.required.some(key => typeof key !== 'string'))) return parameters
-  if (Object.hasOwn(schema, 'additionalProperties') && !hasType && !hasProperties && !hasRequired) return parameters
 
   return {
     type: 'object',

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { protectedRefresh } from './private-operations.js'
 /**
  * Raccoon Work 认证服务。
  *
@@ -20,6 +22,7 @@
  */
 
 import { Service, type Context } from '@deepseek-ai/cordis'
+import { discardResponseBody } from '../../../src/response-body.js'
 import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { withCredentialWriteLock } from './credential-write-lock.js'
 import type { AccountPool } from './account-pool.js'
@@ -201,8 +204,6 @@ export class RaccoonAuth extends Service {
 
   /** 最近一次续期失败的原因（供 `status()` 暴露给 UI）。 */
   private lastRefreshError: string | undefined
-  /** 上次成功获取目录后已经告警过的 HTTP 状态和 200114 业务码。 */
-  private readonly catalogRefusalKeys = new Set<string>()
   // Adapted from magpie-community/plugins packages/raccoon/index.mjs
   // renewToken single-flight; see ./loomy-magpie-license.txt.
   private readonly renewing = new Map<string, { access: string; refresh: string | undefined; task: Promise<RaccoonCredential> }>()
@@ -223,11 +224,16 @@ export class RaccoonAuth extends Service {
     }
     const pending = this.renewing.get(refName)
     if (pending?.access === credential.access_token && pending.refresh === credential.refresh_token) return pending.task
-    const task = (async () => {
+    const task = protectedRefresh(credential.refresh_token!, async () => {
+      if ((await this.ctx.credentials.resolve(ref))?.value !== resolved.value) throw new Error('登录状态已改变')
       const saved = this.unsavedRenewals.get(refName)
       const reusable = saved?.access === credential.access_token && saved.refresh === credential.refresh_token ? saved : undefined
       if (saved !== undefined && reusable === undefined) this.unsavedRenewals.delete(refName)
       const next = reusable?.next ?? await refreshRaccoonCredential(this.product, credential, this.fetchImpl)
+      if (next.access_token === credential.access_token && next.refresh_token === credential.refresh_token) {
+        if (isRaccoonExpired(credential)) throw new RefreshTokenExpiredError('登录已过期，请重新登录')
+        throw new Error('未获得新凭据，保留原有效期')
+      }
       const unsaved = reusable ?? { access: credential.access_token, refresh: credential.refresh_token, next }
       const active = this.renewing.get(refName)
       if (active?.access === credential.access_token && active.refresh === credential.refresh_token) {
@@ -266,7 +272,7 @@ export class RaccoonAuth extends Service {
         }
         throw failure
       })
-    })()
+    }, this.ctx)
     this.renewing.set(refName, { access: credential.access_token, refresh: credential.refresh_token, task })
     void task.finally(() => { if (this.renewing.get(refName)?.task === task) this.renewing.delete(refName) }).catch(() => {})
     return task
@@ -533,8 +539,10 @@ export class RaccoonAuth extends Service {
    * ⚠️ 失败时返回**空数组**：适配器据此回退兜底表。
    * 让模型目录失败不抛错，是为了不让整个 provider 在模型选择器里报错。
    */
-  async fetchModels(pool?: AccountPool): Promise<RaccoonRemoteModel[]> {
-    const credential = await this.resolveForFetchModels(pool)
+  private readonly warnedDirectory = new Set<string>()
+
+  async fetchModels(pool?: AccountPool, selected?: RaccoonCredential): Promise<RaccoonRemoteModel[]> {
+    const credential = selected ?? await this.resolveForFetchModels(pool)
     if (credential === undefined) return []
 
     try {
@@ -552,28 +560,25 @@ export class RaccoonAuth extends Service {
         },
       )
       if (!response.ok) {
-        const refusal = await describeRaccoonCatalogRefusal(response)
-        if (refusal !== undefined) this.warnCatalogRefusal(refusal)
+        if (response.status === 403) {
+          const data = await response.json().catch(() => null) as { code?: unknown; message?: unknown; msg?: unknown; error?: { code?: unknown; message?: unknown; msg?: unknown } } | null
+          const fingerprint = createHash('sha256').update(JSON.stringify([
+            credential.user_id || credential.access_token, credential.office_identity, data?.code ?? data?.error?.code,
+            data?.message ?? data?.msg ?? data?.error?.message ?? data?.error?.msg,
+          ])).digest('hex')
+          if (!this.warnedDirectory.has(fingerprint) && String(data?.code ?? data?.error?.code) === '200114') {
+            this.warnedDirectory.add(fingerprint)
+            if (this.warnedDirectory.size > 64) this.warnedDirectory.delete(this.warnedDirectory.values().next().value!)
+            this.ctx.logger?.warn?.('模型目录暂不可用（403/200114），沿用缓存或内置清单')
+          }
+        } else discardResponseBody(response)
         return []
       }
       const payload = await response.json() as unknown
-      const inlineRefusal = describeRaccoonCatalogPayloadRefusal(payload, response.status)
-      if (inlineRefusal !== undefined) {
-        this.warnCatalogRefusal(inlineRefusal)
-        return []
-      }
-      const models = parseRaccoonModelCatalog(payload)
-      if (response.status === 200 && isValidRaccoonCatalogPayload(payload)) this.catalogRefusalKeys.clear()
-      return models
+      return parseRaccoonModelCatalog(payload)
     } catch {
       return []
     }
-  }
-
-  private warnCatalogRefusal(refusal: { key: string; message: string }): void {
-    if (this.catalogRefusalKeys.has(refusal.key)) return
-    this.catalogRefusalKeys.add(refusal.key)
-    this.ctx.logger?.warn?.(refusal.message)
   }
 
   /** 取一个可用凭据（先账号池，再默认 ref）。 */
@@ -702,47 +707,6 @@ export class RaccoonAuth extends Service {
       }
     }
     return repaired
-  }
-}
-
-const RACCOON_NO_SERVICE_CODE = '200114'
-
-function isValidRaccoonCatalogPayload(payload: unknown): boolean {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return false
-  const root = payload as Record<string, unknown>
-  if (root.code !== 0) return false
-  if (typeof root.data !== 'object' || root.data === null || Array.isArray(root.data)) return false
-  return Array.isArray((root.data as Record<string, unknown>).categories)
-}
-
-function describeRaccoonCatalogPayloadRefusal(
-  payload: unknown,
-  status: number,
-): { key: string; message: string } | undefined {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined
-  const root = payload as Record<string, unknown>
-  const nested = typeof root.error === 'object' && root.error !== null && !Array.isArray(root.error)
-    ? root.error as Record<string, unknown>
-    : undefined
-  const matched = [root.code, nested?.code].some(
-    value => (typeof value === 'string' || typeof value === 'number') && String(value).trim() === RACCOON_NO_SERVICE_CODE,
-  )
-  if (!matched) return undefined
-  // 绝不拼接上游自由文本消息：仅记录固定 HTTP 状态、业务码与预定义中文说明，防止令牌/标识泄漏。
-  return {
-    key: `${status}:${RACCOON_NO_SERVICE_CODE}`,
-    message: `[raccoon] 模型目录被拒绝（HTTP ${status} [${RACCOON_NO_SERVICE_CODE}] 当前请求无权访问模型服务）；沿用旧数据或内置清单`,
-  }
-}
-
-async function describeRaccoonCatalogRefusal(
-  response: Response,
-): Promise<{ key: string; message: string } | undefined> {
-  const text = await response.text().catch(() => '')
-  try {
-    return describeRaccoonCatalogPayloadRefusal(JSON.parse(text) as unknown, response.status)
-  } catch {
-    return undefined
   }
 }
 

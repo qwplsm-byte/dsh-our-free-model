@@ -55,7 +55,7 @@ function normalizeTools(tools) {
     if (tool === null || typeof tool !== 'object') return tool
     if (tool.inputSchema !== undefined) return { ...tool, inputSchema: normalizeRaccoonToolParameters(tool.inputSchema) }
     if (tool.parameters !== undefined) return { ...tool, parameters: normalizeRaccoonToolParameters(tool.parameters) }
-    return tool
+    return { ...tool, parameters: normalizeRaccoonToolParameters(undefined) }
   })
 }
 
