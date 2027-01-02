@@ -109,13 +109,23 @@ export function createForwardCompletion({ adapter, state, signal }) {
       : flattenResponsesTools(openAi.tools).tools
     const handler = typeof onChunk === 'function' ? onChunk : () => {}
     const outcome = { text: '', reasoning: '', toolCalls: [], usage: undefined, truncated: false, error: undefined }
+    // Modern OpenAI clients cap generation with `max_completion_tokens`; the
+    // legacy spelling stays the first fallback so bodies that send both keep
+    // their existing meaning.
     const maxTokens = Number.isFinite(request.maxTokens) ? request.maxTokens
-      : Number.isFinite(openAi.max_tokens) ? openAi.max_tokens : undefined
+      : Number.isFinite(openAi.max_tokens) ? openAi.max_tokens
+      : Number.isFinite(openAi.max_completion_tokens) ? openAi.max_completion_tokens : undefined
     const temperature = Number.isFinite(request.temperature) ? request.temperature
       : Number.isFinite(openAi.temperature) ? openAi.temperature : undefined
     const reasoningEffort = typeof request.reasoningEffort === 'string' ? request.reasoningEffort
       : typeof openAi.reasoning_effort === 'string' ? openAi.reasoning_effort : undefined
     const toolChoice = request.toolChoice === undefined ? openAi.tool_choice : request.toolChoice
+    // OpenAI's `stop` is a string or an array of strings; the adapter only
+    // forwards an array, so a scalar would be dropped without this.
+    const stopRaw = request.stop === undefined ? openAi.stop : request.stop
+    const stop = Array.isArray(stopRaw)
+      ? stopRaw.filter(item => typeof item === 'string' && item !== '')
+      : typeof stopRaw === 'string' && stopRaw !== '' ? [stopRaw] : undefined
     const options = {
       provider: ROUTE_MAIN, model: entry.id,
       messages,
@@ -125,6 +135,7 @@ export function createForwardCompletion({ adapter, state, signal }) {
       ...maxTokens === undefined ? {} : { maxTokens },
       ...reasoningEffort === undefined ? {} : { reasoningEffort },
       ...toolChoice === undefined ? {} : { toolChoice },
+      ...stop === undefined || stop.length === 0 ? {} : { stop },
       sessionId: `forward:${String(openAi.user ?? openAi.conversation ?? request.sessionId ?? 'shared')}`,
       signal: request.signal && signal ? AbortSignal.any([request.signal, signal]) : request.signal ?? signal,
     }
@@ -151,6 +162,10 @@ export function fromOpenAiMessages(body, isResponses, modelId, guardedVision = f
     ? normaliseResponsesInput(body.input)
     : (Array.isArray(body.messages) ? body.messages : [])
   for (const row of rows) {
+    // A null or scalar row is caller junk, not a message: reading `row.role`
+    // off it would throw and turn the whole request into a 502. Skip it the
+    // same way the Anthropic projection skips non-object rows.
+    if (row === null || typeof row !== 'object') continue
     const role = row.role ?? 'user'
     const content = []
     if (typeof row.content === 'string') {
@@ -172,7 +187,14 @@ export function fromOpenAiMessages(body, isResponses, modelId, guardedVision = f
       }
     }
     if (role === 'tool') {
-      out.push({ role: 'tool', content: [{ type: 'text', text: typeof row.content === 'string' ? row.content : JSON.stringify(row.content ?? '') }], toolCallId: row.tool_call_id ?? '', source: { kind: 'tool', callId: row.tool_call_id ?? '' } })
+      // A tool message may carry an array of content parts (OpenAI Chat and
+      // Responses `function_call_output` both allow it). The shared loop above
+      // already projected those into text/image blocks; stringifying the raw
+      // array here turned structured results into "[object Object]".
+      if (content.length === 0) {
+        content.push({ type: 'text', text: typeof row.content === 'string' ? row.content : JSON.stringify(row.content ?? '') })
+      }
+      out.push({ role: 'tool', content, toolCallId: row.tool_call_id ?? '', source: { kind: 'tool', callId: row.tool_call_id ?? '' } })
       continue
     }
     if (role === 'assistant' && Array.isArray(row.tool_calls)) {
@@ -198,13 +220,26 @@ function normaliseResponsesInput(input) {
   if (!Array.isArray(input)) return []
   return input.map(row => {
     if (typeof row === 'string') return { role: 'user', content: row }
+    if (row === null || typeof row !== 'object') return row
     if (row.type === 'function_call') {
       const bare = normalizeToolName(row.name) ?? ''
       const ns = normalizeToolName(row.namespace)
       const name = bare !== '' && ns !== undefined ? flatNamespaceToolName(ns, bare) : (row.name ?? '')
       return { role: 'assistant', content: [], tool_calls: [{ id: row.call_id, function: { name, arguments: row.arguments } }] }
     }
-    if (row.type === 'function_call_output') return { role: 'tool', content: String(row.output ?? ''), tool_call_id: row.call_id }
+    if (row.type === 'function_call_output') {
+      const output = row.output
+      // Responses lets `output` be a string or a list of content parts
+      // (`input_text`, `input_image`, ...). Keep an array intact so the
+      // message projector can read its parts instead of coercing objects.
+      return {
+        role: 'tool',
+        content: typeof output === 'string' || Array.isArray(output)
+          ? output
+          : output === undefined || output === null ? '' : JSON.stringify(output),
+        tool_call_id: row.call_id,
+      }
+    }
     return row
   })
 }
